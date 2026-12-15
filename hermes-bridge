@@ -23,4 +23,4 @@ if [[ ${1:-} == --print-python ]]; then
   printf '%s\n' "$python"
   exit 0
 fi
-exec "$python" -B -u "$package/hermes_bridge.py" "$@"
+exec "$python" -B -u "$package/bridge/hermes_bridge.py" "$@"

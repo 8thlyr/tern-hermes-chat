@@ -99,7 +99,7 @@ local function paste(cx: WindowCx, force_image: boolean): boolean
 	local key = tostring(host.id) .. ":" .. tostring(pane)
 	if active[key] then return true end
 	active[key] = true
-	local argv = { "python3", "-B", tern.plugin.dir .. "/chat_clipboard.py", tostring(pane), mode, remote or "" }
+	local argv = { "python3", "-B", tern.plugin.dir .. "/bridge/chat_clipboard.py", tostring(pane), mode, remote or "" }
 	local ok = pcall(function()
 		tern.process.run(argv, { timeout_ms = 30000 }, function(res: ProcessResult, later: WindowCx?)
 			active[key] = nil
