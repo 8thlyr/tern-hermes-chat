@@ -1,0 +1,15 @@
+schema = 1
+id = "hermes-chat"
+name = "Hermes Chat"
+version = "0.3.0"
+description = "Chat with Hermes Agent in a native Tern block synced with your Telegram conversation."
+icon = "hermes"
+host = "host.luau"
+window = "window.luau"
+styles = ["chat.css"]
+
+[[blocks]]
+id = "chat"
+title = "Hermes"
+icon = "hermes"
+palette = true
