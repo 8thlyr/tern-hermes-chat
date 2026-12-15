@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SOURCE="${HERMES_CHAT_SOURCE:-${HERMES_HOME:-$HOME/.hermes}/hermes-agent}"
+
+# Resolve the Python runtime shipped with Hermes (survives Python version bumps).
+PY=""
+if [[ -f "$SOURCE/.hermes/bin/hermes" ]]; then
+  PY="$(grep -oE '/[^[:space:]"'"'"']+python3' "$SOURCE/.hermes/bin/hermes" | head -1 || true)"
+fi
+if [[ -z "$PY" || ! -x "$PY" ]]; then
+  PY="$(ls -1d "$(dirname "$SOURCE")"/tools/python-*/bin/python3 2>/dev/null | sort -V | tail -1 || true)"
+fi
+if [[ -z "$PY" || ! -x "$PY" ]]; then
+  PY="$(command -v python3)"
+fi
+
+unset PYTHONHOME PYTHONPATH VIRTUAL_ENV
+exec "${HERMES_CHAT_PYTHON:-$PY}" -B -u "$DIR/hermes-bridge.py" "$@"

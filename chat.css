@@ -1,0 +1,352 @@
+/* Hermes Chat: minimal plugin CSS on top of Tern's built-in chat & composer skins. */
+
+/* Keep the native caret anchor in flow, without reserving space for a caption above our bar. */
+.sf-dock[data-surface="plugin.hermes-chat.chat"] .sf-editor .sf-ed-lead {
+	width: 0 !important;
+	max-width: 0 !important;
+	margin: 0 !important;
+}
+
+.sf-dock[data-surface="plugin.hermes-chat.chat"] [data-composer-part="composer"][data-tone] {
+	--profile-color: var(--tc);
+	background-color: color-mix(in srgb, var(--profile-color) 12%, var(--card)) !important;
+	border-color: color-mix(in srgb, var(--profile-color) 55%, var(--card)) !important;
+}
+
+.sf-dock[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.profile"] {
+	width: 24px;
+	height: 24px;
+	justify-content: center;
+	align-items: center;
+}
+
+.sf-dock[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.profile"] .sf-text {
+	color: var(--profile-color);
+	font-size: 18px;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.load-more"] {
+	justify-content: center;
+	padding: 6px 0 10px;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.images"] {
+	gap: 8px;
+}
+
+/* Keep the working indicator centered cleanly above the composer, matching reader column width */
+[data-surface="plugin.hermes-chat.chat"] [data-chat-part="working"],
+[data-surface="plugin.hermes-chat.chat"] [data-role="omp.working"] {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	width: 100%;
+	max-width: 736px;
+	margin: 0 auto 12px;
+	padding: 4px 10px;
+	box-sizing: border-box;
+	font: 500 12.5px/18px var(--sans);
+	color: var(--t2);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="omp.working"] .sf-elapsed {
+	margin-left: auto;
+	font-variant-numeric: tabular-nums;
+	color: var(--t4);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.steer-head"] {
+	margin-bottom: 4px;
+}
+
+/* Waiting indicator above the composer for active background subagents / processes */
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.bg-wait"] {
+	width: 100%;
+	max-width: var(--rd-composer, 736px);
+	margin: 0 auto 8px;
+	box-sizing: border-box;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.bg-wait.head"] {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 5px 10px;
+	border-radius: 6px;
+	cursor: pointer;
+	font: 400 12.5px/18px var(--sans);
+	color: var(--t2);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.bg-wait.head"]:hover {
+	background: rgba(255, 255, 255, 0.04);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.bg-wait.head"] .sf-elapsed {
+	margin-left: auto;
+	font-variant-numeric: tabular-nums;
+	color: var(--t4);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.bg-wait.head.open"] > svg:last-child {
+	transform: rotate(180deg);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.bg-wait.list"] {
+	padding: 2px 10px 4px 28px;
+	gap: 4px;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.bg-wait.item"] {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font: 400 12px/17px var(--sans);
+	color: var(--t2);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.bg-wait.item"] .sf-elapsed {
+	margin-left: auto;
+	font-variant-numeric: tabular-nums;
+	color: var(--t4);
+}
+
+/* Compact collapsible cards for internal/background/agent-relay notices (never user bubbles) */
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.notice"] {
+	width: 100%;
+	max-width: var(--rd-measure, 736px);
+	margin: 4px auto;
+	border-radius: 7px;
+	border: 1px solid rgba(255, 255, 255, 0.07);
+	background: rgba(255, 255, 255, 0.02);
+	box-sizing: border-box;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.notice"] > .sf-card-head {
+	padding: 6px 10px;
+	min-height: 0;
+	font-size: 12.5px;
+	line-height: 17px;
+	color: var(--t2);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.notice.error"] {
+	border-left: 3px solid #fb7185;
+	background: rgba(251, 113, 133, 0.05);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.notice.error"] > .sf-card-head svg {
+	color: #fb7185;
+}
+
+/* Collapsed group of consecutive background-job notices + intervening work-only runs */
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.bg-fold"] {
+	width: 100%;
+	max-width: var(--rd-measure, 736px);
+	margin: 4px auto;
+	border-radius: 7px;
+	border: 1px solid rgba(255, 255, 255, 0.07);
+	background: rgba(255, 255, 255, 0.02);
+	box-sizing: border-box;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.bg-fold.error"] {
+	border-left: 3px solid #fb7185;
+	background: rgba(251, 113, 133, 0.05);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.bg-fold"] > .sf-section-head {
+	padding: 6px 10px;
+	min-height: 24px;
+	font: 500 12.5px/18px var(--sans);
+	letter-spacing: -0.003em;
+	color: var(--t2);
+	cursor: pointer;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.bg-fold"] > .sf-section-head:hover {
+	color: var(--t1);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.bg-fold"] > .sf-section-body {
+	gap: 4px;
+	padding: 2px 10px 8px 14px;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.bg-fold"] [data-role^="hermes-chat.notice"] {
+	margin: 2px 0;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.bg-fold"] [data-role^="hermes-chat.cron."] {
+	margin: 4px 0;
+}
+
+/* Inline output cards for gateway slash commands (/status, /usage, /help, etc.) */
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.slash-output"] {
+	width: 100%;
+	max-width: var(--rd-measure, 736px);
+	margin: 6px auto;
+	border-radius: 8px;
+	border: 1px solid rgba(255, 255, 255, 0.09);
+	border-left: 3px solid #60a5fa;
+	background: rgba(96, 165, 250, 0.05);
+	box-sizing: border-box;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.slash-output.error"] {
+	border-left-color: #fb7185;
+	background: rgba(251, 113, 133, 0.06);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.slash-output"] > .sf-card-head {
+	padding: 6px 10px;
+	min-height: 0;
+	font-size: 12.5px;
+	line-height: 18px;
+	color: var(--t1);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.slash-output"] > .sf-card-head svg {
+	color: #60a5fa;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.slash-output.error"] > .sf-card-head svg {
+	color: #fb7185;
+}
+
+/* Fully collapsed settled work runs (tools + thoughts fold to 1 clean row until clicked) */
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.work-fold"] {
+	width: 100%;
+	max-width: var(--rd-measure, 736px);
+	margin: 0 auto;
+	box-sizing: border-box;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.work-fold"] > .sf-section-head {
+	font: 500 13px/1.3 var(--sans);
+	letter-spacing: -0.003em;
+	color: var(--t2);
+	min-height: 24px;
+	cursor: pointer;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.work-fold"] > .sf-section-head:hover {
+	color: var(--t1);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.work-fold"] > .sf-section-body {
+	gap: 4px;
+	padding: 4px 0 4px 18px;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.work-fold"] .sf-tool.collapsed {
+	box-shadow: none;
+	background: transparent;
+	border-radius: 6px;
+	margin: 0;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.work-fold"] .sf-tool.collapsed > .sf-tool-head {
+	min-height: 24px;
+	padding: 1px 4px;
+	margin: 0 -4px;
+}
+
+/* Distinct styled system cards for [Cron delivery: ...] messages (never user bubbles) */
+[data-surface="plugin.hermes-chat.chat"] [data-role^="hermes-chat.cron."] {
+	width: 100%;
+	max-width: 880px;
+	margin: 10px auto;
+	border-radius: 10px;
+	border: 1px solid rgba(255, 255, 255, 0.08);
+	border-left: 3px solid #94a3b8;
+	background: rgba(148, 163, 184, 0.06);
+	box-sizing: border-box;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.cron.mail"] {
+	border-left-color: #38bdf8;
+	background: rgba(56, 189, 248, 0.06);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.cron.mail"] > .sf-card-head svg {
+	color: #38bdf8;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.cron.inbox"] {
+	border-left-color: #60a5fa;
+	background: rgba(96, 165, 250, 0.06);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.cron.inbox"] > .sf-card-head svg {
+	color: #60a5fa;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.cron.brief"] {
+	border-left-color: #f59e0b;
+	background: rgba(245, 158, 11, 0.06);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.cron.brief"] > .sf-card-head svg {
+	color: #f59e0b;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.cron.finance"] {
+	border-left-color: #34d399;
+	background: rgba(52, 211, 153, 0.06);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.cron.finance"] > .sf-card-head svg {
+	color: #34d399;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.cron.alert"] {
+	border-left-color: #fb7185;
+	background: rgba(251, 113, 133, 0.07);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.cron.alert"] > .sf-card-head svg {
+	color: #fb7185;
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.cron.generic"] {
+	border-left-color: #a78bfa;
+	background: rgba(167, 139, 250, 0.06);
+}
+
+[data-surface="plugin.hermes-chat.chat"] [data-role="hermes-chat.cron.generic"] > .sf-card-head svg {
+	color: #a78bfa;
+}
+
+/* Keep circular send button silhouette crisp; soften glyph when draft is empty */
+[data-surface="plugin.hermes-chat.chat"] [data-role="omp.composer.send"][data-tone="muted"] .kbd {
+	color: var(--t4);
+}
+
+/* Keep turn usage footer visible without requiring hover, matching ACP chat */
+[data-surface="plugin.hermes-chat.chat"] [data-role="omp.turn.usage"] {
+	display: flex;
+	align-items: center;
+	gap: 5px;
+	margin-top: 4px;
+	font: 400 12px/16px var(--sans);
+	font-variant-numeric: tabular-nums;
+	color: var(--t4);
+	opacity: 1;
+}
+
+/* Give Hermes Chat tabs Tern's golden Hermes caduceus app tile instead of the generic agent sparkle */
+button.nav-row[title^="Hermes"] .tn-dk-c[data-program="agent"],
+button.tt[title^="Hermes"] .tn-dk-c[data-program="agent"] {
+	background-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiI+CjxkZWZzPjxsaW5lYXJHcmFkaWVudCBpZD0iYmciIHgxPSIwIiB5MT0iMCIgeDI9IjAiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiNmZmRiNzAiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNlMDlmMTAiLz48L2xpbmVhckdyYWRpZW50PjxsaW5lYXJHcmFkaWVudCBpZD0icmltIiB4MT0iMCIgeTE9IjAiIHgyPSIwIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjZmZmIiBzdG9wLW9wYWNpdHk9IjAuMyIvPjxzdG9wIG9mZnNldD0iMC4xOCIgc3RvcC1jb2xvcj0iI2ZmZiIgc3RvcC1vcGFjaXR5PSIwLjA3Ii8+PHN0b3Agb2Zmc2V0PSIwLjgiIHN0b3AtY29sb3I9IiNmZmYiIHN0b3Atb3BhY2l0eT0iMC4wNCIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2ZmZiIgc3RvcC1vcGFjaXR5PSIwLjEyIi8+PC9saW5lYXJHcmFkaWVudD48cmFkaWFsR3JhZGllbnQgaWQ9ImxpZ2h0Ij48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiNmZmYiIHN0b3Atb3BhY2l0eT0iLjExIi8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjZmZmIiBzdG9wLW9wYWNpdHk9IjAiLz48L3JhZGlhbEdyYWRpZW50PjxjbGlwUGF0aCBpZD0ic3EiPjxwYXRoIGQ9Ik00MC45NiAwYzguMDY1IDAgMTIuMDk3IDAgMTUuMTc3IDEuNTdhMTQuNCAxNC40IDAgMCAxIDYuMjkzIDYuMjkzYzEuNTcgMy4wOCAxLjU3IDcuMTEzIDEuNTcgMTUuMTc3TDY0IDQwLjk2YzAgOC4wNjUgMCAxMi4wOTcgLTEuNTcgMTUuMTc3YTE0LjQgMTQuNCAwIDAgMSAtNi4yOTMgNi4yOTNjLTMuMDggMS41NyAtNy4xMTMgMS41NyAtMTUuMTc3IDEuNTdMMjMuMDQgNjRjLTguMDY1IDAgLTEyLjA5NyAwIC0xNS4xNzcgLTEuNTdhMTQuNCAxNC40IDAgMCAxIC02LjI5MyAtNi4yOTNjLTEuNTcgLTMuMDggLTEuNTcgLTcuMTEzIC0xLjU3IC0xNS4xNzdMMCAyMy4wNGMwIC04LjA2NSAwIC0xMi4wOTcgMS41NyAtMTUuMTc3YTE0LjQgMTQuNCAwIDAgMSA2LjI5MyAtNi4yOTNjMy4wOCAtMS41NyA3LjExMyAtMS41NyAxNS4xNzcgLTEuNTdaIi8+PC9jbGlwUGF0aD48L2RlZnM+CjxnIHRyYW5zZm9ybT0ic2NhbGUoLjI1KSI+CjxwYXRoIGQ9Ik00MC45NiAwYzguMDY1IDAgMTIuMDk3IDAgMTUuMTc3IDEuNTdhMTQuNCAxNC40IDAgMCAxIDYuMjkzIDYuMjkzYzEuNTcgMy4wOCAxLjU3IDcuMTEzIDEuNTcgMTUuMTc3TDY0IDQwLjk2YzAgOC4wNjUgMCAxMi4wOTcgLTEuNTcgMTUuMTc3YTE0LjQgMTQuNCAwIDAgMSAtNi4yOTMgNi4yOTNjLTMuMDggMS41NyAtNy4xMTMgMS41NyAtMTUuMTc3IDEuNTdMMjMuMDQgNjRjLTguMDY1IDAgLTEyLjA5NyAwIC0xNS4xNzcgLTEuNTdhMTQuNCAxNC40IDAgMCAxIC02LjI5MyAtNi4yOTNjLTEuNTcgLTMuMDggLTEuNTcgLTcuMTEzIC0xLjU3IC0xNS4xNzdMMCAyMy4wNGMwIC04LjA2NSAwIC0xMi4wOTcgMS41NyAtMTUuMTc3YTE0LjQgMTQuNCAwIDAgMSA2LjI5MyAtNi4yOTNjMy4wOCAtMS41NyA3LjExMyAtMS41NyAxNS4xNzcgLTEuNTdaIiBmaWxsPSJ1cmwoI2JnKSIvPgo8ZyBjbGlwLXBhdGg9InVybCgjc3EpIj4KPGVsbGlwc2UgY3g9IjMyIiBjeT0iMCIgcng9IjQwIiByeT0iMjQuOCIgZmlsbD0idXJsKCNsaWdodCkiLz4KCjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKDAgMi4yKSIgb3BhY2l0eT0iLjEiPjxwYXRoIGQ9Ik0zMiAxOXYzMSIgc3Ryb2tlPSIjN2E0ZDAwIiBzdHJva2Utd2lkdGg9IjQiIGZpbGw9Im5vbmUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjxjaXJjbGUgY3g9IjMyIiBjeT0iMTUuNSIgcj0iNCIgZmlsbD0iIzdhNGQwMCIvPjxwYXRoIGQ9Ik0zMCAyMi41Yy00LTUtMTEtNy0xOC01IDMgNSAxMCA4IDE4IDd6TTM0IDIyLjVjNC01IDExLTcgMTgtNS0zIDUtMTAgOC0xOCA3eiIgZmlsbD0iIzdhNGQwMCIvPjxwYXRoIGQ9Ik0zOC41IDI4YzAgNC41LTEzIDQtMTMgOXMxMyA0LjUgMTMgOU0yNS41IDI4YzAgNC41IDEzIDQgMTMgOXMtMTMgNC41LTEzIDkiIHN0cm9rZT0iIzdhNGQwMCIgc3Ryb2tlLXdpZHRoPSIzLjIiIGZpbGw9Im5vbmUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjwvZz48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwIC45KSIgb3BhY2l0eT0iLjE2Ij48cGF0aCBkPSJNMzIgMTl2MzEiIHN0cm9rZT0iIzdhNGQwMCIgc3Ryb2tlLXdpZHRoPSI0IiBmaWxsPSJub25lIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz48Y2lyY2xlIGN4PSIzMiIgY3k9IjE1LjUiIHI9IjQiIGZpbGw9IiM3YTRkMDAiLz48cGF0aCBkPSJNMzAgMjIuNWMtNC01LTExLTctMTgtNSAzIDUgMTAgOCAxOCA3ek0zNCAyMi41YzQtNSAxMS03IDE4LTUtMyA1LTEwIDgtMTggN3oiIGZpbGw9IiM3YTRkMDAiLz48cGF0aCBkPSJNMzguNSAyOGMwIDQuNS0xMyA0LTEzIDlzMTMgNC41IDEzIDlNMjUuNSAyOGMwIDQuNSAxMyA0IDEzIDlzLTEzIDQuNS0xMyA5IiBzdHJva2U9IiM3YTRkMDAiIHN0cm9rZS13aWR0aD0iMy4yIiBmaWxsPSJub25lIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz48L2c+PHBhdGggZD0iTTMyIDE5djMxIiBzdHJva2U9IiMxYjFiMzMiIHN0cm9rZS13aWR0aD0iNCIgZmlsbD0ibm9uZSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PGNpcmNsZSBjeD0iMzIiIGN5PSIxNS41IiByPSI0IiBmaWxsPSIjMWIxYjMzIi8+PHBhdGggZD0iTTMwIDIyLjVjLTQtNS0xMS03LTE4LTUgMyA1IDEwIDggMTggN3pNMzQgMjIuNWM0LTUgMTEtNyAxOC01LTMgNS0xMCA4LTE4IDd6IiBmaWxsPSIjMWIxYjMzIi8+PHBhdGggZD0iTTM4LjUgMjhjMCA0LjUtMTMgNC0xMyA5czEzIDQuNSAxMyA5TTI1LjUgMjhjMCA0LjUgMTMgNCAxMyA5cy0xMyA0LjUtMTMgOSIgc3Ryb2tlPSIjMWIxYjMzIiBzdHJva2Utd2lkdGg9IjMuMiIgZmlsbD0ibm9uZSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+Cgo8cGF0aCBkPSJNNDAuOTYgMGM4LjA2NSAwIDEyLjA5NyAwIDE1LjE3NyAxLjU3YTE0LjQgMTQuNCAwIDAgMSA2LjI5MyA2LjI5M2MxLjU3IDMuMDggMS41NyA3LjExMyAxLjU3IDE1LjE3N0w2NCA0MC45NmMwIDguMDY1IDAgMTIuMDk3IC0xLjU3IDE1LjE3N2ExNC40IDE0LjQgMCAwIDEgLTYuMjkzIDYuMjkzYy0zLjA4IDEuNTcgLTcuMTEzIDEuNTcgLTE1LjE3NyAxLjU3TDIzLjA0IDY0Yy04LjA2NSAwIC0xMi4wOTcgMCAtMTUuMTc3IC0xLjU3YTE0LjQgMTQuNCAwIDAgMSAtNi4yOTMgLTYuMjkzYy0xLjU3IC0zLjA4IC0xLjU3IC03LjExMyAtMS41NyAtMTUuMTc3TDAgMjMuMDRjMCAtOC4wNjUgMCAtMTIuMDk3IDEuNTcgLTE1LjE3N2ExNC40IDE0LjQgMCAwIDEgNi4yOTMgLTYuMjkzYzMuMDggLTEuNTcgNy4xMTMgLTEuNTcgMTUuMTc3IC0xLjU3WiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJ1cmwoI3JpbSkiIHN0cm9rZS13aWR0aD0iLjciLz4KPC9nPjwvZz48L3N2Zz4=");
+	background-repeat: no-repeat;
+	background-position: center;
+	background-size: contain;
+}
+
+button.nav-row[title^="Hermes"] .tn-dk-c[data-program="agent"] > svg,
+button.nav-row[title^="Hermes"] .tn-dk-c[data-program="agent"] > .tn-dk-g,
+button.tt[title^="Hermes"] .tn-dk-c[data-program="agent"] > svg,
+button.tt[title^="Hermes"] .tn-dk-c[data-program="agent"] > .tn-dk-g {
+	display: none;
+}

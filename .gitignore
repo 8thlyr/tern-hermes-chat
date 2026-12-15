@@ -1,0 +1,10 @@
+tern.d.luau
+__pycache__/
+*.pyc
+.env
+.env.*
+.venv/
+*.db
+*.db-*
+*.sqlite*
+*.log
