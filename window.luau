@@ -1,140 +1,135 @@
 --!strict
--- Leave empty for the current host. Remote image upload requires an explicit SSH alias.
-
+-- Only an explicit SSH alias matching the active remote host permits uploads.
 local KIND = "hermes-chat.chat"
-local GATEWAY_HOST: string = ""
-assert(GATEWAY_HOST == "" or string.match(GATEWAY_HOST, "^[%w][%w_.%-]*$"), "Invalid gateway host")
-local BLOCK_RATIO = 0.42
+local active: { [string]: boolean } = {}
 
-local function has_kind(cx: WindowCx): boolean
-	for _, t in cx.session:block_types() do
-		if t.kind == KIND then
-			return true
-		end
+local function gateway(): (string?, string?)
+	local alias = tern.getenv("HERMES_CHAT_GATEWAY_HOST")
+	if not alias or alias == "" then return nil, nil end
+	if #alias > 255 or not string.match(alias, "^%w[%w_.%-]*$") then
+		return nil, "HERMES_CHAT_GATEWAY_HOST is not a valid SSH alias."
 	end
-	return false
+	return alias, nil
+end
+
+local function matches(host: ManagedHost, alias: string): boolean
+	return host.name == alias or host.address == alias
 end
 
 local function open_here(cx: WindowCx)
-	if cx:new_block(KIND, nil, "beside", { ratio = BLOCK_RATIO }) ~= nil then
-		return
-	end
-	local host = cx.hosts:current()
-	cx:toast(
-		"error",
-		"Hermes Chat is not loaded on " .. host.name,
-		if has_kind(cx) then "Tern refused the block." else "Run `tern plugin list` on " .. host.name .. "; hermes-chat must be ready there."
-	)
-end
-
-local function open_hermes(cx: WindowCx)
 	for _, pane in cx.session:panes() do
 		if pane.block == KIND then
 			cx.layout:focus(pane.pane)
 			return
 		end
 	end
-	local current = cx.hosts:current()
-	if GATEWAY_HOST == "" or current.name == GATEWAY_HOST or current.address == GATEWAY_HOST then
+	if not cx:new_block(KIND, nil, "beside", { ratio = 0.42 }) then
+		local name = cx.hosts:current().name
+		cx:toast("error", "Could not open Hermes Chat on " .. name, "Check `tern plugin list` on " .. name .. ".")
+	end
+end
+
+local function open_hermes(cx: WindowCx)
+	local alias, err = gateway()
+	if err then
+		cx:toast("error", err)
+		return
+	end
+	if not alias or matches(cx.hosts:current(), alias) then
 		open_here(cx)
 		return
 	end
-	for _, h in cx.hosts:list() do
-		if h.name == GATEWAY_HOST or h.address == GATEWAY_HOST then
-			if h.state ~= "connected" then
-				cx:toast("error", "Not connected to " .. h.name, "Its state is " .. h.state .. ".")
+	for _, host in cx.hosts:list() do
+		if not matches(host, alias) then continue end
+		if host.state ~= "connected" then
+			cx:toast("error", "Not connected to " .. host.name, "Its state is " .. host.state .. ".")
+			return
+		end
+		local target = host.id
+		cx.hosts:switch(target)
+		tern.timer(150, function(later: WindowCx?)
+			if later and later.hosts:current().id == target then open_here(later) end
+		end)
+		return
+	end
+	cx:toast("error", "No " .. alias .. " host in this window", "Add it under Settings › Hosts.")
+end
+
+local function focused_chat(cx: WindowCx): number?
+	local focused = cx.session:focused()
+	for _, pane in cx.session:panes() do
+		if pane.pane == focused and pane.block == KIND then return focused end
+	end
+	return nil
+end
+
+local function target(host: ManagedHost): (string?, string?)
+	if host.kind == "local" then return "", nil end
+	local alias, err = gateway()
+	if not alias then
+		return nil, err or "Set HERMES_CHAT_GATEWAY_HOST to upload clipboard images to " .. host.name .. "."
+	end
+	if not matches(host, alias) then
+		return nil, "HERMES_CHAT_GATEWAY_HOST does not match " .. host.name .. "."
+	end
+	return alias, nil
+end
+
+local function result(res: ProcessResult): (string, string?)
+	if res.timed_out then return "error", "Clipboard capture timed out." end
+	local ok, reply = pcall(tern.json.decode, res.stdout or "")
+	if not ok or type(reply) ~= "table" then return "error", "Could not read the clipboard response." end
+	if res.status ~= 0 or reply.status == "error" then
+		return "error", reply.message or "Clipboard image capture failed."
+	end
+	return reply.status, nil
+end
+
+local function paste(cx: WindowCx, force_image: boolean): boolean
+	local pane = focused_chat(cx)
+	if not pane then return false end
+	local host = cx.hosts:current()
+	local remote, err = target(host)
+	if err and force_image then
+		cx:toast("error", err)
+		return true
+	end
+	-- A text-only probe lets ordinary paste work when SSH uploads are disabled.
+	local mode = if force_image then "image" elseif remote then "paste" else "text"
+	local key = tostring(host.id) .. ":" .. tostring(pane)
+	if active[key] then return true end
+	active[key] = true
+	local argv = { "python3", "-B", tern.plugin.dir .. "/chat_clipboard.py", tostring(pane), mode, remote or "" }
+	local ok = pcall(function()
+		tern.process.run(argv, { timeout_ms = 30000 }, function(res: ProcessResult, later: WindowCx?)
+			active[key] = nil
+			if not later or later.hosts:current().id ~= host.id or focused_chat(later) ~= pane then return end
+			local status, message = result(res)
+			if status == "attached" then return end
+			if status == "no_text" and err then
+				later:toast("error", err)
 				return
 			end
-			cx.hosts:switch(h.id)
-			tern.timer(150, function(later: WindowCx?)
-				if later then
-					open_here(later)
-				end
-			end)
-			return
-		end
-	end
-	cx:toast("error", "No " .. GATEWAY_HOST .. " host in this window", "Add it under Settings › Hosts.")
-end
-
-local function is_hermes_focused(cx: WindowCx): boolean
-	local focused = cx.session:focused()
-	if focused == nil then
-		return false
-	end
-	for _, pane in cx.session:panes() do
-		if pane.pane == focused and pane.block == KIND then
-			return true
-		end
-	end
-	return false
-end
-
-local function clipboard_image_script(prefer_text: boolean, pane: number): string
-	local skip_if_text = if prefer_text
-		then 'if printf "%s\\n" "$TYPES" | grep -qiE "^text/plain"; then echo "NO_IMAGE"; exit 0; fi; '
-		else ""
-	return 'umask 077; set -o pipefail; WD="${WAYLAND_DISPLAY:-$(ls /run/user/$(id -u) 2>/dev/null | grep -m1 "^wayland-[0-9]$")}"; '
-		.. 'if [ -z "$WD" ]; then echo "NO_IMAGE"; exit 0; fi; '
-		.. 'TYPES="$(WAYLAND_DISPLAY="$WD" wl-paste --list-types 2>/dev/null || true)"; '
-		.. skip_if_text
-		.. 'MIME=""; EXT=""; '
-		.. 'for cand in image/png:png image/jpeg:jpg image/webp:webp image/gif:gif; do '
-		.. '  m="${cand%%:*}"; e="${cand##*:}"; '
-		.. '  if printf "%s\\n" "$TYPES" | grep -qix "$m"; then MIME="$m"; EXT="$e"; break; fi; '
-		.. 'done; '
-		.. 'if [ -z "$MIME" ]; then echo "NO_IMAGE"; exit 0; fi; '
-		.. 'NAME="clip-$(date +%s%N)-$$.$EXT"; '
-		.. 'if [ -z "' .. GATEWAY_HOST .. '" ] || [ "$(hostname -s)" = "' .. GATEWAY_HOST .. '" ]; then '
-		.. '  mkdir -p "$HOME/.cache/tern/hermes-clip/' .. tostring(pane) .. '"; '
-		.. '  WAYLAND_DISPLAY="$WD" wl-paste --type "$MIME" > "$HOME/.cache/tern/hermes-clip/' .. tostring(pane) .. '/.$NAME" && mv "$HOME/.cache/tern/hermes-clip/' .. tostring(pane) .. '/.$NAME" "$HOME/.cache/tern/hermes-clip/' .. tostring(pane) .. '/$NAME" && echo "ATTACHED:$NAME"; '
-		.. 'else '
-		.. '  WAYLAND_DISPLAY="$WD" wl-paste --type "$MIME" | ssh -o BatchMode=yes -o ConnectTimeout=3 ' .. GATEWAY_HOST .. ' "umask 077; mkdir -p ~/.cache/tern/hermes-clip/' .. tostring(pane) .. ' && cat > ~/.cache/tern/hermes-clip/' .. tostring(pane) .. '/.$NAME && mv ~/.cache/tern/hermes-clip/' .. tostring(pane) .. '/.$NAME ~/.cache/tern/hermes-clip/' .. tostring(pane) .. '/$NAME" && echo "ATTACHED:$NAME"; '
-		.. 'fi'
-end
-
-local function paste_clipboard_image(cx: WindowCx)
-	local pane = cx.session:focused()
-	if not pane or not is_hermes_focused(cx) then return end
-	local host = cx.hosts:current()
-	if GATEWAY_HOST ~= "" and host.name ~= GATEWAY_HOST and host.address ~= GATEWAY_HOST then return end
-	tern.process.run({ "bash", "-lc", clipboard_image_script(false, pane) }, function(res: ProcessResult, later: WindowCx?)
-		local out = res.stdout or ""
-		if string.find(out, "ATTACHED:", 1, true) ~= nil then
-			return
-		end
-		if later then
-			later:toast("info", "No image in clipboard", "Copy a screenshot or image first, then press Ctrl+Shift+V or Ctrl+Alt+V.")
-		end
+			if message then later:toast("error", message) end
+			if not force_image then
+				later:command("paste") -- Tern's built-in command bypasses overrides.
+			elseif status == "no_image" then
+				later:toast("info", "No image in clipboard", "Copy a screenshot or image first.")
+			end
+		end)
 	end)
+	if not ok then
+		active[key] = nil
+		cx:toast("error", "Could not start the clipboard helper.")
+	end
+	return ok
 end
 
--- When Hermes Chat is focused and the user presses Ctrl+Shift+V (Tern's paste command),
--- attach clipboard images directly; fall back to Tern's normal text paste otherwise.
-tern.override("paste", function(cx: WindowCx): boolean?
-	local pane = cx.session:focused()
-	if not pane or not is_hermes_focused(cx) then
-		return false
-	end
-	local host = cx.hosts:current()
-	if GATEWAY_HOST ~= "" and host.name ~= GATEWAY_HOST and host.address ~= GATEWAY_HOST then return false end
-	tern.process.run({ "bash", "-lc", clipboard_image_script(true, pane) }, function(res: ProcessResult, later: WindowCx?)
-		local out = res.stdout or ""
-		if string.find(out, "ATTACHED:", 1, true) ~= nil then
-			return
-		end
-		if later and later.session:focused() == pane then
-			later:command("paste")
-		end
-	end)
-	return true
+tern.override("paste", function(cx: WindowCx): boolean
+	return paste(cx, false)
 end)
-
 tern.command({ id = "open", title = "Open Hermes", icon = "agent", run = open_hermes })
 tern.command({
-	id = "paste_image",
-	title = "Paste Clipboard Image to Hermes",
-	icon = "image",
-	keys = { "ctrl+alt+v" },
-	run = paste_clipboard_image,
+	id = "paste_image", title = "Paste Clipboard Image to Hermes", icon = "image", keys = { "ctrl+alt+v" },
+	run = function(cx: WindowCx) paste(cx, true) end,
 })

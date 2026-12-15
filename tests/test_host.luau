@@ -1,5 +1,4 @@
--- Luau VM unit tests for hermes-chat host.luau background-job folding and /status slash output rendering.
--- Run via: tests/run_luau_tests.sh (concatenates tern_stub.luau + host.luau + test_host_fold.luau)
+-- Run the real block callbacks against an in-memory Tern host via tests/run_luau_tests.sh.
 
 local harness = __tern_test
 local block_def = harness.get_block_def()
@@ -39,6 +38,24 @@ local function has_err_span(head: any): boolean
 		end
 	end
 	return false
+end
+
+local function collect_nodes(node: any, pred: any, out: { any }?): { any }
+	local found = out or {}
+	if node == nil then
+		return found
+	end
+	if pred(node) then
+		table.insert(found, node)
+	end
+	for _, child in node.c or {} do
+		collect_nodes(child, pred, found)
+	end
+	return found
+end
+
+local function find_node(node: any, pred: any): any?
+	return collect_nodes(node, pred)[1]
 end
 
 local _tz_ref = os.time({ year = 2026, month = 12, day = 12, hour = 12, min = 0, sec = 0 })
@@ -382,15 +399,42 @@ do
 	end
 	send("/compress here 2")
 	local rid = tostring(state.next_queue_id)
+	assert_eq(state.compression_request, rid, "local compression request armed")
 	send("first")
 	assert_eq(harness.get_sent()[#harness.get_sent()], "send:first:queue", "queue before compression receipt")
 	harness.emit_bridge({type="submitted", request_id=rid, status="started", admission_id="comp"})
 	harness.emit_bridge({type="turn_start", generation=5, admission_id="comp", user_text="/compress here 2"})
+	harness.emit_bridge({type="snapshot", session_id="compress", binding="b2", generation=5,
+		running=true, compressing=true, turns={}, pending_queue={}})
+	assert_eq(state.compression_request, rid, "reconnect keeps the local compression request")
+	harness.emit_bridge({type="snapshot", session_id="compress", binding="b2", generation=5,
+		running=true, turns={}, pending_queue={}})
+	assert_eq(state.compression_request, rid, "absent compressing flag never clears the local request")
 	send("second")
 	assert_eq(harness.get_sent()[#harness.get_sent()], "send:second:queue", "queue during compression")
 	harness.emit_bridge({type="slash_result", request_id=rid, command="/compress here 2", ok=true, output="done"})
 	send("ordinary")
 	assert_eq(harness.get_sent()[#harness.get_sent()], "send:ordinary", "normal steering returns")
+	harness.emit_bridge({type="snapshot", session_id="compress", binding="b2", generation=6,
+		running=true, compressing=true, turns={}, pending_queue={}})
+	assert_eq(state.compression_request, "remote", "authoritative snapshots arm remote compression")
+	send("queued remotely")
+	assert_eq(harness.get_sent()[#harness.get_sent()], "send:queued remotely:queue", "follow-up queues while remote compression")
+	harness.emit_bridge({type="turn_complete", text="done"})
+	assert_eq(state.compression_request, nil, "turn completion clears compression")
+	harness.emit_bridge({ type = "pending_queue", compressing = true, items = {} })
+	harness.emit_bridge({ type = "turn_start", generation = 7, user_text = "" })
+	send("after phone compression")
+	assert_eq(harness.get_sent()[#harness.get_sent()], "send:after phone compression:queue", "queue on a textless start")
+	harness.emit_bridge({ type = "pending_queue", compressing = false, items = {} })
+	send("back to steering")
+	assert_eq(harness.get_sent()[#harness.get_sent()], "send:back to steering", "pending update releases remote compression")
+	harness.emit_bridge({ type = "turn_complete" })
+	send("/compact")
+	harness.emit_bridge({ type = "snapshot", session_id = "compress", running = false,
+		binding = "b3", compressing = false, turns = {} })
+	send("after reconnect")
+	assert_eq(harness.get_sent()[#harness.get_sent()], "send:after reconnect", "missed terminal cannot leave queue mode armed")
 	print("PASS: Enter queues before and during compression, then restores steering")
 end
 
@@ -462,7 +506,6 @@ do
 	print("PASS: /q queue shortcut parsing, busy routing, empty draft, recovery and idle")
 end
 
-print("ALL LUAU FOLD & SLASH TESTS PASSED")
 
 do
 	local state, cx = new_state()
@@ -582,4 +625,392 @@ do
 	harness.emit_bridge({ type = "snapshot", profile = "work", profiles = profiles, turns = {} })
 	assert(composer().p.tone ~= box.p.tone, "profile switch changes the chat box tint")
 	print("PASS: profile tint and picker without toolbar label")
+end
+
+-- Agent responses fold full text in queued, live and history; failed recovery rows stay visible;
+-- ordinary 'Message from ...' prose without a relay sender+colon stays a user prompt.
+do
+	local state, cx = new_state()
+	local full = "Message from worker: " .. string.rep("result ", 80)
+	harness.emit_bridge({
+		type = "snapshot", session_id = "dm", running = true, turns = {},
+		pending_queue = {
+			{ id = "agent", status = "queued", text = full },
+			{ id = "phone", status = "queued", text = "my follow-up" },
+			{ id = "lost", status = "failed", text = "Message from worker: lost" },
+			{ id = "maybe", status = "unknown", text = "Message from worker: maybe" },
+		},
+	})
+	local rows = block_def.view(state, cx).main.c
+	assert_eq(#rows, 4, "queued relay folds while recovery rows remain")
+	assert_eq(rows[1].p.head, "Agent response", "queued relay disclosure")
+	assert_eq(rows[1].p.collapsible, true, "expandable")
+	assert_eq(rows[1].p.collapsed, true, "closed by default")
+	assert_eq(rows[1].c[1].p.text, full, "full response inside disclosure")
+	assert_eq(rows[2].c[2].p.text, "my follow-up", "ordinary prompt remains visible")
+	assert_eq(rows[3].p.role, "omp.user", "failed relay stays a recovery row")
+	assert_eq(rows[3].c[1].p.role, "hermes-chat.steer-head", "failed relay keeps recovery controls")
+	assert_eq(rows[3].c[2].p.text, "Message from worker: lost", "failed relay text visible")
+	assert_eq(rows[4].c[1].p.role, "hermes-chat.steer-head", "unknown relay keeps recovery controls")
+
+	harness.emit_bridge({
+		type = "snapshot", session_id = "dm", running = false, pending_queue = {},
+		turns = {
+			{ id = "r", role = "user", notice = { kind = "relay", title = "worker: preview",
+				subtitle = "worker", body = "final result" } },
+			make_user_turn("prose", "Message from the desk was quiet", 12, 0),
+			make_user_turn("empty", "Message from : nobody", 12, 1),
+		},
+	})
+	local history = block_def.view(state, cx).main.c
+	assert_eq(history[1].p.head, "Agent response", "history relay folds")
+	assert_eq(history[1].c[1].p.text.text, "worker", "history sender shown")
+	assert_eq(history[1].c[2].p.text, "final result", "expanded history has result")
+	assert_eq(history[2].p.role, "omp.user", "ordinary 'Message from' prose stays user text")
+	assert_eq(history[3].p.role, "omp.user", "empty relay sender stays user text")
+
+	harness.emit_bridge({ type = "snapshot", session_id = "dm", running = true,
+		generation = 5, turns = {}, pending_queue = {} })
+	harness.emit_bridge({ type = "turn_start", generation = 6,
+		user_text = "Message from worker: live result" })
+	local live = block_def.view(state, cx).main.c
+	assert_eq(live[#live].p.key, "live-user", "live relay row")
+	assert_eq(live[#live].p.head, "Agent response", "live relay folds")
+	assert_eq(live[#live].c[1].p.text, "Message from worker: live result", "live relay keeps full text")
+	print("PASS: agent response folding, relay classification and recovery visibility")
+end
+
+-- Shared turn start helper: native elapsed starts at 0 and run identity changes only on a new turn.
+do
+	local state, cx = new_state()
+	harness.emit_bridge({ type = "snapshot", session_id = "t", running = true,
+		generation = 3, turns = {} })
+	assert_eq(state.working_run_id, 1, "snapshot starts run")
+	local el = find_node(block_def.view(state, cx).dock, function(n) return n.k == "elapsed" end)
+	assert(el ~= nil, "working elapsed node")
+	assert_eq(el.p.age, 0, "elapsed ticks natively from zero")
+	local run = state.working_run_id
+	harness.emit_bridge({ type = "delta", text = "hi" })
+	harness.emit_bridge({ type = "tool_event", id = "x", name = "read", status = "running" })
+	assert_eq(state.working_run_id, run, "stream updates keep the run")
+	harness.emit_bridge({ type = "turn_complete", text = "done" })
+	harness.emit_bridge({ type = "turn_start", generation = 4, user_text = "next" })
+	assert_eq(state.working_run_id, run + 1, "next turn starts a new run")
+	el = find_node(block_def.view(state, cx).dock, function(n) return n.k == "elapsed" end)
+	assert_eq(el.p.key, "el-" .. tostring(run + 1), "new run identity")
+	assert_eq(el.p.age, 0, "new turn elapsed starts at zero")
+	harness.emit_bridge({ type = "turn_complete", text = "" })
+	harness.emit_bridge({ type = "delta", text = "late" })
+	assert_eq(state.working_run_id, run + 2, "idle delta starts a new run")
+	el = find_node(block_def.view(state, cx).dock, function(n) return n.k == "elapsed" end)
+	assert_eq(el.p.age, 0, "delta-started turn elapsed starts at zero")
+	print("PASS: shared turn start and native elapsed")
+end
+
+-- UTF-16 draft edits stay on code-point boundaries and stale native edits are ignored.
+do
+	local state, cx = new_state()
+	harness.emit_bridge({ type = "snapshot", session_id = "d", turns = {}, running = false })
+	block_def.event(state, { ev = "edit", from = 0, to = 0, text = "a😀b", cursor = 4, len = 0 }, cx)
+	assert_eq(state.draft, "a😀b", "emoji draft")
+	assert_eq(state.cursor, 4, "UTF-16 caret")
+	block_def.key(state, { name = "backspace" }, cx)
+	assert_eq(state.draft, "a😀", "backspace removes one UTF-16 code point group")
+	assert_eq(state.cursor, 3, "caret before removed glyph")
+	block_def.key(state, { name = "left" }, cx)
+	assert_eq(state.cursor, 1, "left moves over surrogate pair")
+	block_def.key(state, { name = "backspace" }, cx)
+	assert_eq(state.draft, "😀", "emoji remains after deleting preceding char")
+	assert_eq(state.cursor, 0, "caret at start")
+	block_def.key(state, { name = "delete" }, cx)
+	assert_eq(state.draft, "", "delete removes emoji")
+	block_def.event(state, { ev = "edit", from = 0, to = 0, text = "zz", cursor = 2, len = 99 }, cx)
+	assert_eq(state.draft, "", "stale edit rejected")
+	block_def.key(state, { name = "paste", text = "x😀y" }, cx)
+	assert_eq(state.draft, "x😀y", "key paste inserts")
+	assert_eq(state.cursor, 4, "caret after paste in UTF-16")
+	block_def.key(state, { name = "left" }, cx)
+	block_def.key(state, { name = "left" }, cx)
+	assert_eq(state.cursor, 1, "two lefts land before emoji")
+	block_def.key(state, { name = "delete" }, cx)
+	assert_eq(state.draft, "xy", "delete removes whole emoji")
+	print("PASS: UTF-16 draft edit helper")
+end
+
+-- Current provider leads model scopes and ordering without duplicate ordering logic.
+do
+	local state, cx = new_state()
+	harness.emit_bridge({ type = "snapshot", session_id = "o", turns = {}, running = false })
+	harness.emit_bridge({ type = "model_options", model = "am", provider = "a", providers = {
+		{ slug = "b", name = "B", models = { "bm" }, is_current = false },
+		{ slug = "a", name = "A", models = { "am" }, is_current = true },
+	} })
+	block_def.event(state, { ev = "action", act = "open_model_picker" }, cx)
+	local layer = block_def.view(state, cx).layer
+	assert(layer ~= nil, "model picker layer")
+	local picker = layer.c[1]
+	assert_eq(picker.k, "picker", "picker node")
+	local scope_ids = {}
+	for _, scope in picker.p.scopes or {} do table.insert(scope_ids, scope.id) end
+	assert_eq(table.concat(scope_ids, ","), "all,a,b", "current provider scope first")
+	local groups = {}
+	for _, entry in picker.p.order do
+		if entry.group ~= nil then table.insert(groups, entry.group) end
+	end
+	assert_eq(table.concat(groups, ","), "a,b", "current provider models first")
+	print("PASS: shared provider ordering")
+end
+
+-- Same-profile session rotation preserves the draft and recoverable rows as unsent/unknown,
+-- never retries, clears stale picker state, and cannot carry work across profiles.
+do
+	local state, cx = new_state()
+	harness.emit_bridge({ type = "snapshot", session_id = "s1", profile = "default",
+		binding = "b", generation = 1, running = true, turns = {} })
+	local function send(text: string)
+		block_def.event(state, { ev = "send", text = text }, cx)
+	end
+	local function action(act: string, value: string)
+		block_def.event(state, { ev = "action", act = act, value = value }, cx)
+	end
+	send("fail me")
+	harness.emit_bridge({ type = "submit_error", request_id = "1", message = "refused" })
+	send("unknown me")
+	harness.emit_bridge({ type = "submit_error", request_id = "2", uncertain = true, message = "lost" })
+	send("sending me")
+	block_def.event(state, { ev = "edit", from = 0, to = 0, text = "keep draft", cursor = 10, len = 0 }, cx)
+	action("open_model_picker", "")
+	assert_eq(state.active_picker, "model", "model picker open")
+	state.picker_selected = "a::m"
+	state.picker_query = "q"
+	local sent_before = #harness.get_sent()
+	harness.emit_bridge({ type = "snapshot", session_id = "s2", profile = "default",
+		binding = "b2", generation = 2, running = false, turns = {}, pending_queue = {} })
+	assert_eq(state.draft, "keep draft", "draft preserved across same-profile rotation")
+	assert_eq(state.cursor, 10, "draft caret preserved")
+	assert_eq(state.active_picker, nil, "stale picker closed on rotation")
+	assert_eq(state.picker_query, "", "stale picker query cleared")
+	assert_eq(state.picker_selected, "", "stale picker selection cleared")
+	assert_eq(#state.queued_msgs, 3, "recoverable rows retained")
+	assert_eq(state.queued_msgs[1].status, "failed", "failed row explicitly not sent")
+	assert_eq(state.queued_msgs[2].status, "unknown", "unknown row stays unknown")
+	assert_eq(state.queued_msgs[3].status, "unknown", "sending row becomes unknown")
+	assert_eq(state.queued_msgs[3].admission, nil, "rotated row cannot resume old admission")
+	assert_eq(#harness.get_sent(), sent_before, "rotation never auto retries")
+	local recovery = collect_nodes(block_def.view(state, cx).main, function(n)
+		return type(n.p.key) == "string" and string.sub(n.p.key, 1, 7) == "live-q-"
+	end)
+	assert_eq(#recovery, 3, "recovery rows remain visible")
+	for _, card in recovery do
+		assert_eq(card.p.role, "omp.user", "recovery card")
+		assert_eq(card.c[1].p.role, "hermes-chat.steer-head", "recovery controls present")
+	end
+	action("profile", "other")
+	assert_eq(state.profile, "default", "draft blocks profile switch")
+	block_def.key(state, { name = "c", ctrl = true }, cx)
+	assert_eq(state.draft, "", "draft cleared")
+	action("profile", "other")
+	assert_eq(state.profile, "default", "recoverable queue blocks profile switch")
+	assert_eq(#state.queued_msgs, 3, "recovery rows do not cross profiles")
+
+	local state2, cx2 = new_state()
+	local profiles = { { id = "default", label = "Hermes" }, { id = "work", label = "Work" } }
+	harness.emit_bridge({ type = "snapshot", session_id = "p", profile = "default",
+		profiles = profiles, turns = {}, running = false })
+	local spawns_before = harness.get_spawn_count()
+	local old_child = harness.get_last_spawn().child
+	block_def.event(state2, { ev = "action", act = "open_model_picker" }, cx2)
+	state2.picker_query = "x"
+	state2.picker_selected = "p::m"
+	block_def.event(state2, { ev = "action", act = "profile", value = "work" }, cx2)
+	assert_eq(state2.profile, "work", "profile switch")
+	assert_eq(state2.active_picker, nil, "profile switch clears stale picker")
+	assert_eq(state2.picker_query, "", "profile switch clears picker query")
+	assert_eq(state2.picker_selected, "", "profile switch clears picker selection")
+	assert(old_child.killed and old_child.closed_stdin, "profile switch tears down old bridge")
+	assert_eq(harness.get_spawn_count(), spawns_before + 1, "profile switch spawns one bridge")
+	block_def.event(state2, { ev = "action", act = "profile", value = "ghost" }, cx2)
+	assert_eq(state2.profile, "work", "unknown profile rejected")
+	assert(state2.error_msg ~= nil and string.find(state2.error_msg, "no longer available", 1, true) ~= nil,
+		"stale profile error")
+	print("PASS: session rotation recovery, picker reset and profile isolation")
+end
+
+-- Attachment staging reads each path once, all-or-nothing, rejecting empty and oversized files.
+do
+	harness.clear_files()
+	harness.set_file("/tmp/ok.png", "PNGDATA")
+	harness.set_file("/tmp/empty.png", "")
+	local state, cx = new_state()
+	harness.emit_bridge({ type = "snapshot", session_id = "att", turns = {}, running = false })
+	block_def.key(state, { name = "paste", text = "/tmp/ok.png\n/tmp/empty.png" }, cx)
+	assert_eq(#state.attachments, 0, "failed multi-file paste stages nothing")
+	assert_eq(harness.get_read_count("/tmp/ok.png"), 1, "first file read once")
+	assert_eq(harness.get_read_count("/tmp/empty.png"), 1, "empty file read once")
+	assert(string.find(state.draft, "/tmp/ok.png", 1, true) ~= nil, "failed paste stays as text")
+	block_def.key(state, { name = "c", ctrl = true }, cx)
+	assert_eq(state.draft, "", "draft cleared")
+	harness.set_file("/tmp/ok2.png", "SECOND")
+	block_def.key(state, { name = "paste", text = "/tmp/ok.png\n/tmp/ok2.png" }, cx)
+	assert_eq(#state.attachments, 2, "valid multi-file paste stages all")
+	assert_eq(harness.get_read_count("/tmp/ok.png"), 2, "good paste reads path once more, not twice")
+	assert_eq(harness.get_read_count("/tmp/ok2.png"), 1, "second path read once")
+	assert_eq(state.attachments[1].size, 7, "staged size")
+	assert_eq(state.attachments[2].name, "ok2.png", "staged name")
+	assert_eq(state.draft, "", "staged paste consumes text")
+	harness.set_file("/tmp/big.png", string.rep("x", 10 * 1024 * 1024 + 1))
+	block_def.key(state, { name = "paste", text = "/tmp/big.png" }, cx)
+	assert_eq(#state.attachments, 2, "oversized paste rejected without touching existing attachments")
+	assert_eq(state.draft, "/tmp/big.png", "oversized paste stays text")
+	assert_eq(harness.get_read_count("/tmp/big.png"), 1, "oversized file read once")
+
+	local state2, cx2 = new_state()
+	harness.emit_bridge({ type = "snapshot", session_id = "att2", turns = {}, running = false })
+	harness.set_file("/tmp/zero.png", "")
+	block_def.key(state2, { name = "paste", text = "/tmp/zero.png" }, cx2)
+	assert_eq(#state2.attachments, 0, "empty paste rejected")
+	assert_eq(state2.draft, "/tmp/zero.png", "empty paste stays text")
+	block_def.key(state2, { name = "c", ctrl = true }, cx2)
+	harness.set_file("/tmp/ok3.png", "THIRD")
+	harness.set_file("/tmp/broken.png", false)
+	block_def.key(state2, { name = "paste", text = "/tmp/ok3.png\n/tmp/broken.png" }, cx2)
+	assert_eq(#state2.attachments, 0, "unreadable file rejects the whole multi-file paste")
+	assert_eq(state2.draft, "/tmp/ok3.png\n/tmp/broken.png", "failed multi-file paste stays editable")
+	block_def.event(state2, { ev = "send" }, cx2)
+	assert_eq(#state2.attachments, 0, "failed paste cannot send partial attachments")
+	assert(state2.queued_msgs[1].attachments == nil or #state2.queued_msgs[1].attachments == 0,
+		"failed paste sends plain text with no attachments")
+	print("PASS: attachment staging single-read and all-or-nothing validation")
+end
+
+-- BlockDef.unmount tears down the bridge; exit 78 gives an actionable message with no respawn
+-- and no raw stderr; other exits still respawn.
+do
+	local state, cx = new_state()
+	local timers_before = #harness.get_timers()
+	local spawns_before = harness.get_spawn_count()
+	harness.emit_exit(78, "SECRET raw stderr")
+	assert_eq(harness.get_spawn_count(), spawns_before, "no immediate respawn")
+	assert_eq(#harness.get_timers(), timers_before, "exit 78 schedules no respawn timer")
+	assert(state.error_msg ~= nil and string.find(state.error_msg, "Hermes install", 1, true) ~= nil,
+		"startup failure mentions Hermes install")
+	assert(string.find(state.error_msg, "HERMES_CHAT_SOURCE", 1, true) ~= nil, "mentions source override")
+	assert(string.find(state.error_msg, "HERMES_CHAT_PYTHON", 1, true) ~= nil, "mentions python override")
+	assert(string.find(state.error_msg, "SECRET", 1, true) == nil, "no raw stderr in message")
+	assert_eq(state.conn, "disconnected", "startup failure disconnects")
+	assert_eq(state.conn_reason, state.error_msg, "actionable reason shown")
+
+	local state2, cx2 = new_state()
+	local timers2 = #harness.get_timers()
+	harness.emit_exit(1, "RAW STDERR")
+	assert_eq(#harness.get_timers(), timers2 + 1, "other exits schedule respawn")
+	assert(state2.conn_reason ~= nil and string.find(state2.conn_reason, "restarting", 1, true) ~= nil,
+		"restarting reason")
+	assert(string.find(state2.conn_reason, "RAW", 1, true) == nil, "no raw stderr on exit")
+	block_def.unmount(state2, cx2)
+	assert_eq(state2.unloaded, true, "unmount marks exited block unloaded")
+
+	local state3, cx3 = new_state()
+	local live_child = harness.get_last_spawn().child
+	block_def.unmount(state3, cx3)
+	assert_eq(state3.unloaded, true, "unmount marks live block unloaded")
+	assert(live_child.killed and live_child.closed_stdin, "unmount terminates live bridge")
+	assert_eq(state3.child, nil, "unmount clears child")
+	local spawns_after = harness.get_spawn_count()
+	harness.run_timers()
+	assert_eq(harness.get_spawn_count(), spawns_after, "unmounted block does not respawn")
+	print("PASS: BlockDef.unmount, exit 78 startup failure and stderr isolation")
+end
+
+-- Approval buttons follow offered choices, dispatch colon-containing prompt ids, and reject
+-- stale or unoffered choices; snapshots normalize optional choices.
+do
+	local state, cx = new_state()
+	harness.emit_bridge({ type = "snapshot", session_id = "ap", turns = {}, running = false })
+	local function action(act: string, value: string)
+		block_def.event(state, { ev = "action", act = act, value = value }, cx)
+	end
+	local function approval_cards()
+		return collect_nodes(block_def.view(state, cx).main, function(n)
+			return n.k == "card" and type(n.p.key) == "string" and string.sub(n.p.key, 1, 9) == "approval-"
+		end)
+	end
+	local function buttons_in(cards: { any })
+		return collect_nodes({ c = cards }, function(n) return n.k == "button" end)
+	end
+	local function labels(buttons: { any })
+		local out = {}
+		for _, b in buttons do table.insert(out, b.p.label) end
+		return table.concat(out, ",")
+	end
+	harness.emit_bridge({ type = "approval_request", prompt_id = "req:42",
+		execution_generation = 3, command = "make build", choices = { "once", "session", "deny" } })
+	local buttons = buttons_in(approval_cards())
+	assert_eq(labels(buttons), "Allow once,Allow for this session,Deny", "only offered choices with readable session label")
+	local sent_before = #harness.get_sent()
+	action("approve", "req:42:session")
+	assert_eq(harness.get_sent()[#harness.get_sent()], "approve:req:42:session:3", "colon prompt id targets current approval")
+	local sent_after_valid = #harness.get_sent()
+	action("approve", "req:42:always")
+	assert_eq(#harness.get_sent(), sent_after_valid, "unoffered choice rejected")
+	harness.emit_bridge({ type = "approval_settled", prompt_id = "req:42" })
+	action("approve", "req:42:once")
+	assert_eq(#harness.get_sent(), sent_after_valid, "stale approval id rejected")
+	assert_eq(#state.approvals, 0, "settled approval removed")
+	harness.emit_bridge({ type = "snapshot", session_id = "ap", turns = {}, running = false, approvals = {
+		{ prompt_id = "snap:1", command = "git push", choices = { "session", "deny" } },
+		{ prompt_id = "default:2", command = "ls", choices = {} },
+	} })
+	local cards = approval_cards()
+	assert_eq(#cards, 2, "snapshot approvals rendered")
+	local snap_buttons = buttons_in({ cards[1] })
+	assert_eq(labels(snap_buttons), "Allow for this session,Deny", "snapshot offered choices")
+	local default_buttons = buttons_in({ cards[2] })
+	assert_eq(#default_buttons, 0, "no invented choices")
+	action("approve", "snap:1:session")
+	assert_eq(harness.get_sent()[#harness.get_sent()], "approve:snap:1:session", "snapshot approval dispatch")
+	action("approve", "default:2:once")
+	assert_eq(harness.get_sent()[#harness.get_sent()], "approve:snap:1:session", "no reply when no choices were offered")
+	assert_eq(sent_before < sent_after_valid, true, "valid approval sent")
+	print("PASS: approval choices, colon prompt ids and stale/unauthorized rejection")
+end
+
+-- Profiles event before a startup error still permits switching to the only other profile while
+-- disconnected, and stale picker state is avoided.
+do
+	local state, cx = new_state()
+	local spawns_before = harness.get_spawn_count()
+	local old_child = harness.get_last_spawn().child
+	harness.emit_bridge({ type = "profiles", profiles = { { id = "work", label = "Work" } } })
+	assert_eq(#state.profiles, 1, "profiles event accepted")
+	harness.emit_bridge({ type = "error", message = "Default profile unavailable" })
+	assert_eq(state.error_msg, "Default profile unavailable", "startup error shown")
+	local dock = block_def.view(state, cx).dock
+	local composer = dock.c[#dock.c]
+	local bar = composer.c[#composer.c]
+	local profile_action = nil
+	for _, node in bar.c do
+		if node.p.key == "profile" then profile_action = node.p.actions.click end
+	end
+	assert(profile_action ~= nil, "profile switcher offered with only one alternative")
+	block_def.event(state, { ev = "action", act = profile_action }, cx)
+	assert_eq(state.active_picker, "profile", "profile picker opens")
+	local layer = block_def.view(state, cx).layer
+	assert(layer ~= nil, "profile picker renders with only another profile")
+	local picker = layer.c[1]
+	assert_eq(picker.k, "picker", "profile picker node")
+	assert_eq(#picker.p.items, 1, "only available profile listed")
+	assert_eq(picker.p.selected, "profile:work", "fallback selection avoids stale current profile")
+	block_def.key(state, { name = "enter" }, cx)
+	assert_eq(state.profile, "work", "switched to available profile while disconnected")
+	assert_eq(state.conn, "connecting", "bridge reconnects for new profile")
+	assert_eq(state.error_msg, nil, "old startup error cleared")
+	assert(old_child.killed and old_child.closed_stdin, "old bridge stopped")
+	assert_eq(harness.get_spawn_count(), spawns_before + 1, "new profile bridge spawned")
+	assert_eq(state.active_picker, nil, "picker closed after switch")
+	block_def.event(state, { ev = "action", act = "profile", value = "ghost" }, cx)
+	assert_eq(state.profile, "work", "unlisted profile rejected")
+	assert(state.error_msg ~= nil and string.find(state.error_msg, "no longer available", 1, true) ~= nil,
+		"stale profile message")
+	print("PASS: profiles event and switching to the only other profile while disconnected")
 end

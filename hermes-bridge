@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SOURCE="${HERMES_CHAT_SOURCE:-${HERMES_HOME:-$HOME/.hermes}/hermes-agent}"
-
-# Resolve the Python runtime shipped with Hermes (survives Python version bumps).
-PY=""
-if [[ -f "$SOURCE/.hermes/bin/hermes" ]]; then
-  PY="$(grep -oE '/[^[:space:]"'"'"']+python3' "$SOURCE/.hermes/bin/hermes" | head -1 || true)"
-fi
-if [[ -z "$PY" || ! -x "$PY" ]]; then
-  PY="$(ls -1d "$(dirname "$SOURCE")"/tools/python-*/bin/python3 2>/dev/null | sort -V | tail -1 || true)"
-fi
-if [[ -z "$PY" || ! -x "$PY" ]]; then
-  PY="$(command -v python3)"
-fi
-
+package=$(cd "$(dirname "$0")" && pwd)
+source_dir=${HERMES_CHAT_SOURCE:-${HERMES_HOME:-$HOME/.hermes}/hermes-agent}
 unset PYTHONHOME PYTHONPATH VIRTUAL_ENV
-exec "${HERMES_CHAT_PYTHON:-$PY}" -B -u "$DIR/hermes-bridge.py" "$@"
+
+# Let Hermes choose its active generation. Searching by Python version can
+# accidentally launch a different install after an update.
+python=${HERMES_CHAT_PYTHON:-}
+if [[ -z $python ]]; then
+  python=$(cd "$source_dir" && python3 -B -c '
+from pathlib import Path
+from pm.environments import selected_venv
+print(selected_venv(Path.cwd()) / "bin/python")
+') || exit 78
+fi
+if [[ ! -x $python || ! -f $python ]]; then
+  echo 'Set HERMES_CHAT_PYTHON to the Python executable in your Hermes environment.' >&2
+  exit 78
+fi
+if [[ ${1:-} == --print-python ]]; then
+  printf '%s\n' "$python"
+  exit 0
+fi
+exec "$python" -B -u "$package/hermes_bridge.py" "$@"

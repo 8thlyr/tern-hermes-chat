@@ -6,22 +6,21 @@ tmp=$(mktemp -d)
 tmp=$(realpath "$tmp")
 trap 'rm -rf "$tmp"' EXIT
 tern plugin types "$tmp"
-# Tern 0.9.57 emits two `export type PaneEvent` blocks; luau-lsp rejects the duplicate.
-awk '
-BEGIN { seen = 0; skip = 0 }
-/^export type PaneEvent = \{/ { seen++; if (seen > 1) { skip = 1; next } }
-skip { if ($0 == "}") skip = 0; next }
-{ print }
-' "$tmp/tern.d.luau" > "$tmp/tern.clean.d.luau"
-mv "$tmp/tern.clean.d.luau" "$tmp/tern.d.luau"
+# Tern 0.9.57 calls both the PaneUI input and the pane lifecycle payload PaneEvent.
+# Disambiguate the generated types without losing either event's fields.
+sdk="$tmp/tern.d.luau"
+if [[ $(grep -c '^export type PaneEvent = ' "$sdk") == 2 ]]; then
+  sed -i -e '/^--- A bound event as a pane program and its service hear it\./{n;s/^export type PaneEvent = /export type PaneInputEvent = /;}' \
+         -e '/ui:PaneUI/s/ev:PaneEvent/ev:PaneInputEvent/g' "$sdk"
+fi
 mise x github:JohnnyMorganz/luau-lsp@latest -- luau-lsp analyze --definitions="$tmp/tern.d.luau" ./*.luau
 bash tests/run_luau_tests.sh
-# Ask installed PM for its read-only selection before discarding the entire login environment.
-python=$(cd "$source_dir" && python3 -B -c 'from pathlib import Path; from pm.environments import selected_venv; print(selected_venv(Path.cwd()) / "bin/python")')
+# Resolve exactly the runtime the installed plugin uses before isolating the test home.
+python=$(./hermes-bridge --print-python)
 mkdir -p "$tmp/home/.hermes" "$tmp/install" "$tmp/run"
 clean=(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 TMPDIR="$tmp" HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/run"
        HERMES_HOME="$tmp/home/.hermes" HERMES_INSTALL_STATE_DIR="$tmp/install"
        HERMES_CHAT_SOURCE="$source_dir" HERMES_CHAT_PYTHON="$python" PYTHONDONTWRITEBYTECODE=1)
 mkdir -p "$tmp/unit/.hermes"
-"${clean[@]}" HOME="$tmp/unit" HERMES_HOME="$tmp/unit/.hermes" "$python" -B -m unittest test_bridge test_lifecycle
+"${clean[@]}" HOME="$tmp/unit" HERMES_HOME="$tmp/unit/.hermes" "$python" -B -m unittest discover
 "${clean[@]}" "$python" -B tests/smoke.py

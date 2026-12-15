@@ -1,9 +1,10 @@
 --!strict
 -- Hermes Chat: native Tern chat block synced 1:1 with the active Hermes Telegram DM thread.
--- Spawns hermes-bridge (JSON-lines over stdin/stdout) which attaches directly to the active
--- Telegram DM session via Hermes's canonical gateway WebSocket (~/.hermes/gateway.sock).
+-- The bridge speaks JSON lines here and owns the connection to the local Hermes gateway.
 
 local ui = tern.ui
+local Editor = require("./editor")
+local History = require("./history")
 local Outbox = require("./outbox")
 
 type ProfileEntry = {
@@ -26,55 +27,12 @@ type FlatModelEntry = {
 	is_current_provider: boolean,
 }
 
-type ImageRef = {
-	path: string?,
-	data_b64: string?,
-	mime: string,
-	name: string,
-}
-
+type ImageRef = History.ImageRef
+type LinkRef = History.LinkRef
+type TurnPart = History.TurnPart
+type SystemNotice = History.SystemNotice
+type Turn = History.Turn
 type PendingAttachment = Outbox.Attachment
-
-type LinkRef = {
-	href: string,
-	label: string,
-}
-
-type TurnPart = {
-	kind: string,
-	id: string?,
-	name: string?,
-	target: string?,
-	status: string?,
-	text: string?,
-	images: { ImageRef }?,
-	links: { LinkRef }?,
-	at: number?,
-	took: number?,
-}
-
-type NoticeItem = {
-	id: string?,
-	kind: string?,
-	label: string?,
-	detail: string?,
-	status: string?,
-	exit_code: number?,
-	failed: boolean?,
-	command: string?,
-	output: string?,
-}
-
-type SystemNotice = {
-	kind: string,
-	tone: string?,
-	icon: string?,
-	title: string,
-	meta: string?,
-	subtitle: string?,
-	body: string?,
-	items: { NoticeItem }?,
-}
 
 type BgWorker = {
 	id: string,
@@ -82,18 +40,6 @@ type BgWorker = {
 	label: string,
 	detail: string?,
 	started_at: number?,
-}
-
-type Turn = {
-	id: string,
-	role: string,
-	ts: number?,
-	took_ms: number?,
-	text: string?,
-	notice: SystemNotice?,
-	images: { ImageRef }?,
-	links: { LinkRef }?,
-	parts: { TurnPart }?,
 }
 
 type CompletionItem = {
@@ -108,6 +54,7 @@ type ApprovalItem = {
 	execution_generation: number?,
 	command: string,
 	reason: string?,
+	choices: { string },
 }
 
 type UndoEntry = {
@@ -135,20 +82,6 @@ type SlashOutput = {
 	after_turn_id: string,
 }
 
-type TurnRenderItem = {
-	kind: string, -- "single" | "bg_group"
-	turn: Turn?,
-	key: string?,
-	turns: { Turn }?,
-	job_count: number?,
-	failed_count: number?,
-	tool_count: number?,
-	thought_count: number?,
-	first_ts: number?,
-	last_ts: number?,
-	noun: string?,
-}
-
 type State = {
 	pane: number,
 	cx: BlockCx,
@@ -171,12 +104,10 @@ type State = {
 	running: boolean,
 	turn_started_at: number?,
 	working_run_id: number,
-	working_age_ms: number,
 	turns: { Turn },
 	last_turn_id: string,
 	respawn_delay_ms: number,
 	unloaded: boolean,
-	total: number,
 	hidden: number,
 	-- Live streaming turn state
 	live_text: string,
@@ -220,78 +151,6 @@ type State = {
 	error_msg: string?,
 	notice_msg: string?,
 }
-
--- Track all live block bridges so unload tears them down cleanly.
-local active_children: { [number]: Child } = {}
-local active_states: { [number]: State } = {}
-
---------------------------------------------------------------------------------
--- UTF-16 <-> UTF-8 helpers (Tern editor offsets are UTF-16 code units)
---------------------------------------------------------------------------------
-
-local function utf16_len(s: string): number
-	local n = 0
-	for _, cp in utf8.codes(s) do
-		n += if cp > 0xFFFF then 2 else 1
-	end
-	return n
-end
-
-local function utf16_to_byte(s: string, u16: number): number
-	if u16 <= 0 then
-		return 1
-	end
-	local acc = 0
-	for pos, cp in utf8.codes(s) do
-		if acc >= u16 then
-			return pos
-		end
-		acc += if cp > 0xFFFF then 2 else 1
-	end
-	return #s + 1
-end
-
-local function prev_u16_step(s: string, u16: number): number
-	if u16 <= 0 then
-		return 0
-	end
-	local acc = 0
-	local last = 0
-	for _, cp in utf8.codes(s) do
-		local w = if cp > 0xFFFF then 2 else 1
-		if acc >= u16 then
-			return last
-		end
-		last = acc
-		acc += w
-	end
-	return last
-end
-
-local function next_u16_step(s: string, u16: number): number
-	local acc = 0
-	for _, cp in utf8.codes(s) do
-		local w = if cp > 0xFFFF then 2 else 1
-		acc += w
-		if acc > u16 then
-			return acc
-		end
-	end
-	return acc
-end
-
-local function splice_u16(s: string, from_u16: number, to_u16: number, insert_text: string): (string, number)
-	local len = utf16_len(s)
-	local a = math.clamp(from_u16, 0, len)
-	local b = math.clamp(to_u16, 0, len)
-	if a > b then
-		a, b = b, a
-	end
-	local ba = utf16_to_byte(s, a)
-	local bb = utf16_to_byte(s, b)
-	local out = string.sub(s, 1, ba - 1) .. insert_text .. string.sub(s, bb)
-	return out, a + utf16_len(insert_text)
-end
 
 local function push_undo(state: State)
 	local stack = state.undo_stack
@@ -401,11 +260,7 @@ local function short_model_label(model: string): string
 	return model
 end
 
-local function build_filtered_models(state: State): { FlatModelEntry }
-	local out: { FlatModelEntry } = {}
-	local q = string.lower(trim(state.picker_query))
-	local scope = state.model_scope
-	-- Put current provider first when viewing "all"
+local function ordered_providers(state: State): { ProviderEntry }
 	local ordered: { ProviderEntry } = {}
 	for _, p in state.model_providers do
 		if p.is_current then
@@ -417,7 +272,15 @@ local function build_filtered_models(state: State): { FlatModelEntry }
 			table.insert(ordered, p)
 		end
 	end
-	for _, p in ordered do
+	return ordered
+end
+
+local function build_filtered_models(state: State): { FlatModelEntry }
+	local out: { FlatModelEntry } = {}
+	local q = string.lower(trim(state.picker_query))
+	local scope = state.model_scope
+	-- Put current provider first when viewing "all"
+	for _, p in ordered_providers(state) do
 		if q ~= "" or scope == "all" or scope == "" or scope == p.slug then
 			for _, m in p.models do
 				local hay = string.lower(m .. " " .. p.slug .. " " .. p.name)
@@ -462,6 +325,21 @@ local function basename(path: string): string
 	return string.match(path, "([^/]+)$") or path
 end
 
+local function store_blob(state: State, cache_key: string, bytes: string, mime: string): string?
+	local cached = state.blobs[cache_key]
+	if cached ~= nil then
+		return cached
+	end
+	local bok, blob_id = pcall(function()
+		return state.cx:blob(bytes, mime)
+	end)
+	if bok and type(blob_id) == "string" and #blob_id > 0 then
+		state.blobs[cache_key] = blob_id
+		return blob_id
+	end
+	return nil
+end
+
 local function load_image_blob(state: State, img: ImageRef): string?
 	local cache_key: string? = nil
 	if img.path ~= nil and #img.path > 0 then
@@ -480,7 +358,7 @@ local function load_image_blob(state: State, img: ImageRef): string?
 	local bytes: string? = nil
 	if img.path ~= nil and #img.path > 0 then
 		local ok, data = pcall(tern.fs.read, img.path, MAX_IMAGE_BYTES)
-		if ok and type(data) == "string" and #data > 0 then
+		if ok and type(data) == "string" and #data > 0 and #data <= MAX_IMAGE_BYTES then
 			bytes = data
 		end
 	elseif img.data_b64 ~= nil and #img.data_b64 > 0 then
@@ -492,15 +370,7 @@ local function load_image_blob(state: State, img: ImageRef): string?
 	if bytes == nil then
 		return nil
 	end
-
-	local bok, blob_id = pcall(function()
-		return state.cx:blob(bytes, img.mime)
-	end)
-	if bok and type(blob_id) == "string" and #blob_id > 0 then
-		state.blobs[cache_key] = blob_id
-		return blob_id
-	end
-	return nil
+	return store_blob(state, cache_key, bytes, img.mime)
 end
 
 local function unescape_shell_path(raw: string): string
@@ -530,8 +400,8 @@ local function unescape_shell_path(raw: string): string
 	return s
 end
 
--- Parses a pasted string that consists strictly of 1+ existing local image paths.
--- Returns nil if any token is not an existing local image file.
+-- Parses a pasted string that consists strictly of 1+ local image path tokens.
+-- Existence and content are validated in one read when staging.
 local function parse_pasted_image_paths(raw: string): { string }?
 	local s = trim(raw)
 	if s == "" then
@@ -539,21 +409,18 @@ local function parse_pasted_image_paths(raw: string): { string }?
 	end
 	-- First try the entire trimmed string as a single path (handles unquoted paths with spaces).
 	local whole = unescape_shell_path(s)
-	if string.sub(whole, 1, 1) == "/" and mime_for_path(whole) ~= nil then
-		local ok, exists = pcall(tern.fs.exists, whole)
-		if ok and exists then
-			return { whole }
-		end
+	if string.sub(whole, 1, 1) == "/"
+		and mime_for_path(whole) ~= nil
+		and string.find(whole, "\n", 1, true) == nil
+		and string.find(whole, "\r", 1, true) == nil
+	then
+		return { whole }
 	end
 	-- Otherwise split by lines (multi-file drag/paste).
 	local paths: { string } = {}
 	for line in string.gmatch(s, "[^\r\n]+") do
 		local cand = unescape_shell_path(line)
 		if string.sub(cand, 1, 1) ~= "/" or mime_for_path(cand) == nil then
-			return nil
-		end
-		local ok, exists = pcall(tern.fs.exists, cand)
-		if not ok or not exists then
 			return nil
 		end
 		table.insert(paths, cand)
@@ -565,27 +432,31 @@ local function parse_pasted_image_paths(raw: string): { string }?
 end
 
 local function stage_image_paths(state: State, paths: { string }): boolean
-	local added = false
+	if #paths == 0 then
+		return false
+	end
+	-- Validate and read every path before touching attachments, so a failed
+	-- multi-file paste never stages a partial set or sends the rest.
+	local staged: { PendingAttachment } = {}
 	for _, p in paths do
 		local mime = mime_for_path(p)
-		if mime ~= nil then
-			local ok, bytes = pcall(tern.fs.read, p, MAX_IMAGE_BYTES)
-			if ok and type(bytes) == "string" and #bytes > 0 then
-				local blob_id = load_image_blob(state, { path = p, mime = mime, name = basename(p) })
-				state.next_att_id += 1
-				table.insert(state.attachments, {
-					id = "att-" .. tostring(state.next_att_id),
-					path = p,
-					mime = mime,
-					name = basename(p),
-					size = #bytes,
-					blob = blob_id,
-				})
-				added = true
-			end
+		if mime == nil then
+			return false
 		end
+		local ok, bytes = pcall(tern.fs.read, p, MAX_IMAGE_BYTES)
+		if not ok or type(bytes) ~= "string" or #bytes == 0 or #bytes > MAX_IMAGE_BYTES then
+			return false
+		end
+		local digest = tern.sha256(bytes)
+		table.insert(staged, {
+			id = "att-" .. tostring(state.next_att_id + #staged + 1),
+			path = p, mime = mime, name = basename(p), size = #bytes, sha256 = digest,
+			blob = store_blob(state, "sha:" .. digest, bytes, mime),
+		})
 	end
-	return added
+	state.next_att_id += #staged
+	table.move(staged, 1, #staged, #state.attachments + 1, state.attachments)
+	return true
 end
 
 local function append_image_nodes(out: { Node }, state: State, images: { ImageRef }?, key_prefix: string)
@@ -619,180 +490,51 @@ local function focus_composer(cx: BlockCx)
 	cx:frame({ { "focus", "dock.composer.editor" } })
 end
 
-local function is_omp_relay(text: string): boolean
-	return string.sub(text, 1, 13) == "Message from "
-end
+local APPROVAL_CHOICE_LABELS: { [string]: string } = {
+	once = "Allow once",
+	session = "Allow for this session",
+	always = "Always allow",
+	deny = "Deny",
+}
 
-local function parse_cron_delivery(text: string): (string?, string)
-	local header, rest = string.match(text, "^%[Cron delivery:%s*([^%]\r\n]+)%]%s*\r?\n?(.*)$")
-	if header == nil or trim(header) == "" then
-		return nil, text
-	end
-	return trim(header), trim(rest or "")
-end
-
-local function is_bg_notice_turn(turn: Turn): boolean
-	if turn.role ~= "user" then
-		return false
-	end
-	if turn.notice ~= nil then
-		return true
-	end
-	local text = turn.text or ""
-	if text == "" then
-		return false
-	end
-	if is_omp_relay(text) then
-		return true
-	end
-	local cron_name = parse_cron_delivery(text)
-	return cron_name ~= nil
-end
-
-local function is_work_only_assistant_turn(turn: Turn): boolean
-	if turn.role ~= "assistant" then
-		return false
-	end
-	local parts = turn.parts
-	if parts == nil or #parts == 0 then
-		return false
-	end
-	local has_work = false
-	for _, part in parts do
-		if part.kind == "md" and ((part.text ~= nil and #part.text > 0) or (part.images ~= nil and #part.images > 0)) then
-			return false
-		end
-		if part.kind == "tool" or (part.kind == "thinking" and part.text ~= nil and #part.text > 0) then
-			has_work = true
+local function add_approval(state: State, approval: ApprovalItem)
+	for i, existing in state.approvals do
+		if existing.prompt_id == approval.prompt_id then
+			state.approvals[i] = approval
+			return
 		end
 	end
-	return has_work
+	table.insert(state.approvals, approval)
 end
 
-local function partition_turn_groups(turns: { Turn }, running: boolean, has_pending_user: boolean): { TurnRenderItem }
-	local out: { TurnRenderItem } = {}
-	local n = #turns
-	if n == 0 then
-		return out
+local function has_profile_alternatives(state: State): boolean
+	for _, p in state.profiles do
+		if p.id ~= state.profile then
+			return true
+		end
 	end
+	return false
+end
 
-	-- If a live turn is running and its incoming background-job notice was already
-	-- persisted as the trailing turn in `turns`, keep that live turn unfolded.
-	local foldable_end = n
-	if running and not has_pending_user and is_bg_notice_turn(turns[n]) then
-		foldable_end = n - 1
-	end
-
-	local i = 1
-	while i <= foldable_end do
-		local t = turns[i]
-		if not is_bg_notice_turn(t) then
-			table.insert(out, { kind = "single", turn = t })
-			i += 1
-		else
-			local run_turns: { Turn } = { t }
-			local notice_turns = 1
-			local j = i + 1
-			while j <= foldable_end and (is_bg_notice_turn(turns[j]) or is_work_only_assistant_turn(turns[j])) do
-				table.insert(run_turns, turns[j])
-				if is_bg_notice_turn(turns[j]) then
-					notice_turns += 1
-				end
-				j += 1
+local function apply_profiles(state: State, profiles: { ProfileEntry })
+	state.profiles = profiles
+	if state.active_picker == "profile" then
+		local valid = false
+		for _, p in profiles do
+			if "profile:" .. p.id == state.picker_selected then
+				valid = true
+				break
 			end
-
-			if notice_turns >= 2 then
-				local job_count = 0
-				local failed_count = 0
-				local tool_count = 0
-				local thought_count = 0
-				local first_ts: number? = nil
-				local last_ts: number? = nil
-				local all_cron = true
-				local all_relay = true
-
-				for _, rt in run_turns do
-					if rt.ts ~= nil and rt.ts > 0 then
-						if first_ts == nil or rt.ts < first_ts then
-							first_ts = rt.ts
-						end
-						if last_ts == nil or rt.ts > last_ts then
-							last_ts = rt.ts
-						end
-					end
-					if is_bg_notice_turn(rt) then
-						if rt.notice ~= nil then
-							all_cron = false
-							if rt.notice.kind ~= "relay" then
-								all_relay = false
-							end
-							local items = rt.notice.items
-							if items ~= nil and #items > 0 then
-								job_count += #items
-								local item_fails = 0
-								for _, it in items do
-									if it.failed then
-										item_fails += 1
-									end
-								end
-								if item_fails > 0 then
-									failed_count += item_fails
-								elseif rt.notice.tone == "error" then
-									failed_count += 1
-								end
-							else
-								job_count += 1
-								if rt.notice.tone == "error" then
-									failed_count += 1
-								end
-							end
-						else
-							local txt = rt.text or ""
-							if is_omp_relay(txt) then
-								all_cron = false
-							else
-								all_relay = false
-							end
-							job_count += 1
-						end
-					elseif rt.parts ~= nil then
-						for _, part in rt.parts do
-							if part.kind == "tool" then
-								tool_count += 1
-							elseif part.kind == "thinking" and part.text ~= nil and #part.text > 0 then
-								thought_count += 1
-							end
-						end
-					end
-				end
-
-				local noun = if all_cron then "cron deliveries" elseif all_relay then "agent updates" else "background jobs"
-				table.insert(out, {
-					kind = "bg_group",
-					key = "bg-fold-" .. run_turns[1].id,
-					turns = run_turns,
-					job_count = job_count,
-					failed_count = failed_count,
-					tool_count = tool_count,
-					thought_count = thought_count,
-					first_ts = first_ts,
-					last_ts = last_ts,
-					noun = noun,
-				})
-			else
-				for _, rt in run_turns do
-					table.insert(out, { kind = "single", turn = rt })
-				end
-			end
-			i = j
+		end
+		if not valid then
+			state.picker_selected = ""
+		end
+		if not has_profile_alternatives(state) then
+			state.active_picker = nil
+			state.picker_query = ""
+			state.picker_selected = ""
 		end
 	end
-
-	for k = foldable_end + 1, n do
-		table.insert(out, { kind = "single", turn = turns[k] })
-	end
-
-	return out
 end
 
 local function compute_tail_id(state: State): string?
@@ -829,7 +571,7 @@ local function compute_tail_id(state: State): string?
 		return nil
 	end
 	local has_pending = state.pending_user ~= nil or state.pending_user_notice ~= nil or #state.pending_images > 0
-	local groups = partition_turn_groups(state.turns, state.running, has_pending)
+	local groups = History.groups(state.turns, state.running, has_pending)
 	local last_grp = groups[#groups]
 	if last_grp ~= nil and last_grp.kind == "bg_group" and last_grp.key ~= nil then
 		return "main." .. last_grp.key
@@ -1010,6 +752,22 @@ local function request_completions(state: State)
 	update_local_slash_completions(state)
 end
 
+local function set_draft(state: State, text: string, cursor: number?, keep_history: boolean?)
+	state.draft = text
+	state.cursor = cursor or Editor.length(text)
+	state.anchor = nil
+	if not keep_history then
+		state.history_idx = nil
+	end
+	request_completions(state)
+end
+
+local function edit_draft(state: State, from_u16: number, to_u16: number, insert_text: string, cursor: number?)
+	push_undo(state)
+	local updated, calc_cursor = Editor.splice(state.draft, from_u16, to_u16, insert_text)
+	set_draft(state, updated, if cursor ~= nil then math.clamp(cursor, 0, Editor.length(updated)) else calc_cursor)
+end
+
 local function apply_completion(state: State, item: CompletionItem)
 	local cmd = item.display or (if item.text then "/" .. item.text else "")
 	if cmd == "" then
@@ -1024,7 +782,7 @@ local function apply_completion(state: State, item: CompletionItem)
 	else
 		state.draft = cmd .. " "
 	end
-	state.cursor = utf16_len(state.draft)
+	state.cursor = Editor.length(state.draft)
 	state.anchor = nil
 	state.comp_open = false
 	state.completions = {}
@@ -1075,14 +833,16 @@ local function submit_prompt(state: State, raw_text: string)
 	state.history_idx = nil
 	state.history_saved = ""
 
-	local img_paths: { string } = {}
-	for _, att in state.attachments do
-		table.insert(img_paths, att.path)
-	end
 	state.next_queue_id += 1
 	local id = tostring(state.next_queue_id)
 	local payload: { [string]: any } = { op = "send", request_id = id, text = text }
-	if #img_paths > 0 then payload.images = img_paths end
+	if #state.attachments > 0 then
+		local images = {}
+		for _, att in state.attachments do
+			table.insert(images, { path = att.path, sha256 = att.sha256 })
+		end
+		payload.images = images
+	end
 	local token = string.lower(string.match(text, "^%S+") or "")
 	local compression = not queue_intent and (token == "/compress" or token == "/compact")
 	-- Arm on submit, before the owner can send a start or admission receipt.
@@ -1090,7 +850,7 @@ local function submit_prompt(state: State, raw_text: string)
 	if queue_intent then payload.queue = true end
 	if not send_bridge(state, payload) then
 		state.draft = raw_text
-		state.cursor = utf16_len(raw_text)
+		state.cursor = Editor.length(raw_text)
 		state.cx:render()
 		return
 	end
@@ -1118,6 +878,37 @@ local function clear_live(state: State)
 	state.approvals = {}
 end
 
+local function begin_turn(state: State)
+	if state.running and state.turn_started_at ~= nil then
+		return
+	end
+	state.running = true
+	state.turn_started_at = os.time()
+	state.working_run_id += 1
+end
+
+local function clear_picker_state(state: State)
+	state.active_picker = nil
+	state.picker_query = ""
+	state.picker_selected = ""
+	state.completions = {}
+	state.comp_idx = 1
+	state.comp_open = false
+	state.comp_query = ""
+	state.comp_dismissed_for = nil
+end
+
+local function reset_session_state(state: State, preserve_recovery: boolean)
+	state.queued_msgs = if preserve_recovery then Outbox.recover(state.queued_msgs) else {}
+	state.slash_outputs = {}
+	state.bg_fold_open = {}
+	state.history = {}
+	state.history_idx = nil
+	state.history_saved = ""
+	state.undo_stack = {}
+	clear_picker_state(state)
+end
+
 -- Receipts belong to one generation, not the persistent slash-command log.
 -- Until resume replaces the provisional turns, show corrections before the answer.
 local function settle_steers(state: State, provisional: boolean)
@@ -1138,6 +929,17 @@ local function settle_steers(state: State, provisional: boolean)
 end
 
 local REFRESHING_HISTORY = "Message completed. Refreshing history."
+
+-- Pending updates can precede message.start, which often has no command text.
+-- Don't disarm a locally submitted compression on an older pending update.
+local function sync_compression(state: State, active: boolean?, reset: boolean)
+	if reset then state.compression_request = nil end
+	if active then
+		state.compression_request = state.compression_request or "remote"
+	elseif active == false and state.compression_request == "remote" then
+		state.compression_request = nil
+	end
+end
 
 local function handle_bridge_message(state: State, msg: { [string]: any })
 	local mtype = msg.type
@@ -1160,6 +962,12 @@ local function handle_bridge_message(state: State, msg: { [string]: any })
 		return
 	end
 
+	if mtype == "profiles" then
+		apply_profiles(state, msg.profiles)
+		state.cx:render()
+		return
+	end
+
 	if mtype == "history" then
 		local earlier: { Turn } = msg.turns
 		for _, turn in state.turns do table.insert(earlier, turn) end
@@ -1173,12 +981,7 @@ local function handle_bridge_message(state: State, msg: { [string]: any })
 		if msg.profile ~= nil and msg.profile ~= state.profile then return end
 		local changed = state.session_id ~= "" and msg.session_id ~= state.session_id
 		if changed then
-			state.queued_msgs = {}
-			state.slash_outputs = {}
-			state.bg_fold_open = {}
-			state.history = {}
-			state.history_idx = nil
-			state.undo_stack = {}
+			reset_session_state(state, true)
 			state.notice_msg = "Session changed. Review your draft before sending."
 		end
 		if changed or state.generation ~= msg.generation or not msg.running then
@@ -1188,20 +991,18 @@ local function handle_bridge_message(state: State, msg: { [string]: any })
 		if state.notice_msg == REFRESHING_HISTORY then
 			state.notice_msg = nil
 		end
-		if state.binding ~= tostring(msg.binding or "") then state.compression_request = nil end
+		sync_compression(state, msg.compressing, changed or
+			(msg.compressing == false and (not msg.running or state.binding ~= msg.binding)))
 		state.binding = tostring(msg.binding or "")
 		state.generation = msg.generation
 		state.conn_reason = nil
 		state.respawn_delay_ms = 2000
-		if type(msg.approvals) == "table" then state.approvals = msg.approvals end
+		state.approvals = msg.approvals or {}
 		local prev_last_id = state.last_turn_id
-		local was_running = state.running
 		state.conn = "connected"
 		state.profile = tostring(msg.profile or state.profile)
 		state.label = tostring(msg.label or "Hermes")
-		if type(msg.profiles) == "table" then
-			state.profiles = msg.profiles :: { ProfileEntry }
-		end
+		if msg.profiles then apply_profiles(state, msg.profiles) end
 		state.session_id = tostring(msg.session_id or "")
 		state.model = tostring(msg.model or "")
 		if type(msg.provider) == "string" then
@@ -1216,18 +1017,12 @@ local function handle_bridge_message(state: State, msg: { [string]: any })
 		if type(msg.context_max) == "number" then
 			state.context_max = msg.context_max
 		end
-		state.running = msg.running == true
-		if not state.running then
-			if was_running then state.compression_request = nil end
+		if msg.running == true then
+			begin_turn(state)
+		else
+			state.running = false
 			state.turn_started_at = nil
-		elseif not was_running then
-			state.turn_started_at = os.time()
-			state.working_run_id += 1
-			state.working_age_ms = 0
-		elseif state.turn_started_at == nil then
-			state.turn_started_at = os.time()
 		end
-		state.total = if type(msg.total) == "number" then msg.total else 0
 		state.hidden = if type(msg.hidden) == "number" then msg.hidden else 0
 		if type(msg.turns) == "table" then
 			state.turns = msg.turns :: { Turn }
@@ -1293,6 +1088,7 @@ local function handle_bridge_message(state: State, msg: { [string]: any })
 	end
 
 	if mtype == "pending_queue" then
+		sync_compression(state, msg.compressing, false)
 		state.queued_msgs = Outbox.reconcile(state.queued_msgs, msg.items or {}, msg.held == true)
 		state.cx:render()
 		return
@@ -1331,13 +1127,7 @@ local function handle_bridge_message(state: State, msg: { [string]: any })
 				end
 			end
 		end
-		local was_running = state.running
-		state.running = true
-		if not was_running or state.turn_started_at == nil then
-			state.turn_started_at = os.time()
-			state.working_run_id += 1
-			state.working_age_ms = 0
-		end
+		begin_turn(state)
 		state.notice_msg = nil
 		if type(msg.user_notice) == "table" then
 			state.pending_user = nil
@@ -1361,10 +1151,7 @@ local function handle_bridge_message(state: State, msg: { [string]: any })
 		local chunk = if type(msg.text) == "string" then msg.text else ""
 		if chunk ~= "" then
 			if not state.running then
-				state.running = true
-				state.turn_started_at = os.time()
-				state.working_run_id += 1
-				state.working_age_ms = 0
+				begin_turn(state)
 				sync_status(state)
 			end
 			state.live_text ..= chunk
@@ -1385,10 +1172,7 @@ local function handle_bridge_message(state: State, msg: { [string]: any })
 		local chunk = if type(msg.text) == "string" then msg.text else ""
 		if chunk ~= "" then
 			if not state.running then
-				state.running = true
-				state.turn_started_at = os.time()
-				state.working_run_id += 1
-				state.working_age_ms = 0
+				begin_turn(state)
 				sync_status(state)
 			end
 			state.live_thinking ..= chunk
@@ -1408,10 +1192,7 @@ local function handle_bridge_message(state: State, msg: { [string]: any })
 
 	if mtype == "tool_event" then
 		if not state.running then
-			state.running = true
-			state.turn_started_at = os.time()
-			state.working_run_id += 1
-			state.working_age_ms = 0
+			begin_turn(state)
 		end
 		local id = tostring(msg.id or "")
 		local name = tostring(msg.name or "tool")
@@ -1592,17 +1373,9 @@ local function handle_bridge_message(state: State, msg: { [string]: any })
 	end
 
 	if mtype == "approval_request" then
-		local pid = tostring(msg.prompt_id or "")
-		if pid ~= "" then
-			table.insert(state.approvals, {
-				prompt_id = pid,
-				execution_generation = if type(msg.execution_generation) == "number" then msg.execution_generation else nil,
-				command = tostring(msg.command or "Action requires approval"),
-				reason = if type(msg.reason) == "string" and #msg.reason > 0 then msg.reason else nil,
-			})
-			sync_status(state)
-			state.cx:render()
-		end
+		add_approval(state, msg :: ApprovalItem)
+		sync_status(state)
+		state.cx:render()
 		return
 	end
 
@@ -1702,6 +1475,19 @@ local function handle_bridge_message(state: State, msg: { [string]: any })
 	end
 end
 
+local function stop_child(state: State)
+	local child = state.child
+	state.child = nil
+	if child ~= nil then
+		pcall(function()
+			child:close_stdin()
+		end)
+		pcall(function()
+			child:kill("terminate")
+		end)
+	end
+end
+
 local function spawn_bridge(state: State)
 	local script = tern.plugin.dir .. "/hermes-bridge"
 	state.bridge_id += 1
@@ -1715,17 +1501,22 @@ local function spawn_bridge(state: State)
 			end
 			handle_bridge_message(state, decoded)
 		end,
-		stderr = function(_line: string) end,
 		exit = function(res: SpawnExit)
 			if state.unloaded or state.bridge_id ~= bridge_id then return end
 			Outbox.disconnect(state.queued_msgs)
 			state.approvals = {}
-			if state.child ~= nil and active_children[state.pane] == state.child then
-				active_children[state.pane] = nil
-				state.child = nil
-			end
+			state.child = nil
 			state.running = false
 			state.turn_started_at = nil
+			if res.status == 78 then
+				local message = "Hermes bridge failed to start (exit 78). Check your Hermes installation or set HERMES_CHAT_SOURCE / HERMES_CHAT_PYTHON."
+				state.conn = "disconnected"
+				state.conn_reason = message
+				state.error_msg = message
+				sync_status(state)
+				state.cx:render()
+				return
+			end
 			state.conn = "reconnecting"
 			state.conn_reason = "bridge exited (" .. tostring(res.status) .. "); restarting..."
 			sync_status(state)
@@ -1734,7 +1525,7 @@ local function spawn_bridge(state: State)
 				local delay = state.respawn_delay_ms
 				state.respawn_delay_ms = math.min(delay * 2, 15000)
 				tern.timer(delay, function()
-					if not state.unloaded and state.child == nil then
+					if not state.unloaded and state.bridge_id == bridge_id and state.child == nil then
 						spawn_bridge(state)
 					end
 				end)
@@ -1742,7 +1533,6 @@ local function spawn_bridge(state: State)
 		end,
 	})
 	state.child = child
-	active_children[state.pane] = child
 end
 
 --------------------------------------------------------------------------------
@@ -1759,15 +1549,15 @@ type CronStyle = {
 local function classify_cron(name: string): CronStyle
 	local low = string.lower(name)
 	if string.find(low, "inbox", 1, true) ~= nil then
-		return { kind = "inbox", icon = "inbox", badge = "Inbox zero", tone = "info" }
+		return { kind = "inbox", icon = "inbox", badge = "Inbox", tone = "info" }
 	end
-	if string.find(low, "mail", 1, true) ~= nil or string.find(low, "email", 1, true) ~= nil then
+	if string.find(low, "mail", 1, true) ~= nil then
 		return { kind = "mail", icon = "bell", badge = "Mail watch", tone = "info" }
 	end
 	if string.find(low, "morning", 1, true) ~= nil then
 		return { kind = "brief", icon = "sun", badge = "Morning brief", tone = "warning" }
 	end
-	if string.find(low, "evening", 1, true) ~= nil and string.find(low, "cash", 1, true) == nil then
+	if string.find(low, "evening", 1, true) ~= nil then
 		return { kind = "brief", icon = "moon", badge = "Evening brief", tone = "warning" }
 	end
 	if string.find(low, "brief", 1, true) ~= nil or string.find(low, "summary", 1, true) ~= nil then
@@ -1778,24 +1568,31 @@ local function classify_cron(name: string): CronStyle
 		or string.find(low, "finance", 1, true) ~= nil
 		or string.find(low, "stripe", 1, true) ~= nil
 		or string.find(low, "tax", 1, true) ~= nil
-		or string.find(low, "rollup", 1, true) ~= nil
 	then
 		return { kind = "finance", icon = "chart", badge = "Finance", tone = "success" }
 	end
-	if string.find(low, "watchdog", 1, true) ~= nil
-		or string.find(low, "alert", 1, true) ~= nil
-		or string.find(low, "watch", 1, true) ~= nil
-		or string.find(low, "syncthing", 1, true) ~= nil
-		or string.find(low, "health", 1, true) ~= nil
-		or string.find(low, "reminder", 1, true) ~= nil
-		or string.find(low, "approver", 1, true) ~= nil
-	then
-		return { kind = "alert", icon = "shield-alert", badge = "Watch", tone = "error" }
+	if string.find(low, "alert", 1, true) or string.find(low, "watch", 1, true) then
+		return { kind = "alert", icon = "shield-alert", badge = "Watch", tone = "warning" }
 	end
 	return { kind = "generic", icon = "clock", badge = "Cron", tone = "accent" }
 end
 
+local function agent_response(key: string, text: string, sender: string?): Node
+	local body: { Node } = {}
+	if sender and sender ~= "" then
+		table.insert(body, ui.text(ui.span(sender, "muted")))
+	end
+	table.insert(body, ui.md(text))
+	return ui.node("card", {
+		key = key, role = "hermes-chat.notice", head = "Agent response",
+		collapsible = true, collapsed = true,
+	}, body)
+end
+
 local function build_system_notice_card(key: string, notice: SystemNotice, time_str: string?): Node
+	if notice.kind == "relay" then
+		return agent_response(key, notice.body or notice.title, notice.subtitle)
+	end
 	local meta_parts: { string } = {}
 	if notice.meta ~= nil and notice.meta ~= "" then
 		table.insert(meta_parts, notice.meta)
@@ -1870,7 +1667,7 @@ local function append_turn_nodes(out: { Node }, state: State, turn: Turn)
 			return
 		end
 		local text = turn.text or ""
-		local cron_name, cron_body = parse_cron_delivery(text)
+		local cron_name, cron_body = History.cron(text)
 		if cron_name ~= nil then
 			local style = classify_cron(cron_name)
 			local badge_key = "cron-badge"
@@ -1899,19 +1696,11 @@ local function append_turn_nodes(out: { Node }, state: State, turn: Turn)
 			table.insert(out, ui.node("card", card_props, cron_children))
 			return
 		end
-		local user_body: { Node } = {}
-		local is_relay = is_omp_relay(text)
-		if is_relay then
-			local fallback_notice: SystemNotice = {
-				kind = "relay",
-				tone = "muted",
-				icon = "agent",
-				title = "Agent update",
-				body = text,
-			}
-			table.insert(out, build_system_notice_card(prefix, fallback_notice, time_str))
+		if History.is_relay(text) then
+			table.insert(out, agent_response(prefix, text, nil))
 			return
 		end
+		local user_body: { Node } = {}
 		append_image_nodes(user_body, state, turn.images, prefix)
 		if text ~= "" then
 			table.insert(user_body, ui.md(text))
@@ -2141,13 +1930,11 @@ local function append_turn_nodes(out: { Node }, state: State, turn: Turn)
 	flush_work_run(nil)
 end
 
-local function build_bg_fold_section(state: State, grp: TurnRenderItem): Node
-	local group_key = grp.key or "bg-fold"
-	local job_count = grp.job_count or 0
-	local failed_count = grp.failed_count or 0
-	local tool_count = grp.tool_count or 0
-	local thought_count = grp.thought_count or 0
-	local noun = grp.noun or "background jobs"
+local function build_bg_fold_section(state: State, grp: History.Group): Node
+	local group_key = grp.key
+	local job_count, failed_count = grp.job_count, grp.failed_count
+	local tool_count, thought_count = grp.tool_count, grp.thought_count
+	local noun = grp.noun
 
 	local tail_parts: { string } = {}
 	if tool_count > 0 then
@@ -2179,10 +1966,8 @@ local function build_bg_fold_section(state: State, grp: TurnRenderItem): Node
 	end
 
 	local body_children: { Node } = {}
-	if grp.turns ~= nil then
-		for _, rt in grp.turns do
-			append_turn_nodes(body_children, state, rt)
-		end
+	for i = grp.first, grp.last do
+		append_turn_nodes(body_children, state, state.turns[i])
 	end
 
 	local sec_props: { [string]: any } = {
@@ -2271,16 +2056,14 @@ local function render_main(state: State): Node
 	end
 
 	local has_pending = state.pending_user ~= nil or state.pending_user_notice ~= nil or #state.pending_images > 0
-	local groups = partition_turn_groups(state.turns, state.running, has_pending)
+	local groups = History.groups(state.turns, state.running, has_pending)
 	for _, grp in groups do
 		if grp.kind == "bg_group" then
 			table.insert(children, build_bg_fold_section(state, grp))
-			if grp.turns ~= nil then
-				for _, rt in grp.turns do
-					append_anchored_slashes(rt.id)
-				end
+			for i = grp.first, grp.last do
+				append_anchored_slashes(state.turns[i].id)
 			end
-		elseif grp.turn ~= nil then
+		else
 			append_turn_nodes(children, state, grp.turn)
 			append_anchored_slashes(grp.turn.id)
 		end
@@ -2295,6 +2078,8 @@ local function render_main(state: State): Node
 
 	if state.pending_user_notice ~= nil then
 		table.insert(children, build_system_notice_card("live-user", state.pending_user_notice, format_time(os.time())))
+	elseif state.pending_user and History.is_relay(state.pending_user) then
+		table.insert(children, agent_response("live-user", state.pending_user, nil))
 	elseif state.pending_user ~= nil or #state.pending_images > 0 then
 		local live_u_body: { Node } = {}
 		append_image_nodes(live_u_body, state, state.pending_images, "live-u")
@@ -2368,6 +2153,11 @@ local function render_main(state: State): Node
 
 	for i, q in state.queued_msgs do
 		local failed = q.status == "failed" or q.status == "unknown"
+		local key = "live-q-" .. tostring(i) .. "-" .. q.id
+		if not failed and History.is_relay(q.text) then
+			table.insert(children, agent_response(key, q.text, nil))
+			continue
+		end
 		local labels: { [string]: string } = {
 			sending = "Sending…", queued = "Queued for the next turn", started = "Starting…",
 			held = "Paused until your next send",
@@ -2389,7 +2179,7 @@ local function render_main(state: State): Node
 			for _, att in q.attachments do table.insert(body, ui.text(att.name)) end
 		end
 		table.insert(children, ui.node("card", {
-			key = "live-q-" .. tostring(i) .. "-" .. q.id, role = "omp.user", chatPart = "prompt",
+			key = key, role = "omp.user", chatPart = "prompt",
 		}, body))
 	end
 
@@ -2400,23 +2190,21 @@ local function render_main(state: State): Node
 		if a.reason then
 			table.insert(body, ui.text(ui.span(a.reason, "muted")))
 		end
-		table.insert(body, ui.row({
-			ui.button("Allow once", {
-				key = "allow-" .. tostring(idx),
-				variant = "primary",
-				actions = { click = "approve=" .. a.prompt_id .. ":once" },
-			}),
-			ui.button("Always allow", {
-				key = "always-" .. tostring(idx),
-				variant = "default",
-				actions = { click = "approve=" .. a.prompt_id .. ":always" },
-			}),
-			ui.button("Deny", {
-				key = "deny-" .. tostring(idx),
-				variant = "danger",
-				actions = { click = "approve=" .. a.prompt_id .. ":deny" },
-			}),
-		}))
+		local buttons: { Node } = {}
+		for _, choice in a.choices do
+			local variant: "primary" | "danger" | "default" =
+				if choice == "once" then "primary" elseif choice == "deny" then "danger" else "default"
+			table.insert(buttons, ui.button(APPROVAL_CHOICE_LABELS[choice], {
+				key = "approval-" .. tostring(idx) .. "-" .. choice,
+				variant = variant,
+				actions = { click = "approve=" .. a.prompt_id .. ":" .. choice },
+			}))
+		end
+		if #buttons > 0 then
+			table.insert(body, ui.row(buttons))
+		else
+			table.insert(body, ui.text(ui.span("Answer this request in Telegram.", "muted")))
+		end
 		table.insert(children, ui.card(
 			{ ui.span("Approval required", "warn strong") },
 			body,
@@ -2543,7 +2331,7 @@ local function render_dock(state: State): Node
 		if state.turn_started_at ~= nil then
 			table.insert(work_children, ui.node("elapsed", {
 				key = "el-" .. tostring(state.working_run_id),
-				age = state.working_age_ms,
+				age = 0,
 			}))
 		end
 		table.insert(dock_children, ui.node("row", {
@@ -2592,7 +2380,7 @@ local function render_dock(state: State): Node
 		end
 		profile_tone = colors[index % #colors + 1]
 	end
-	if #state.profiles > 1 then
+	if has_profile_alternatives(state) then
 		table.insert(bar_children, ui.node("row", {
 			key = "profile",
 			role = "hermes-chat.profile",
@@ -2739,25 +2527,46 @@ local function apply_effort_selection(state: State, level: string)
 end
 
 local function apply_profile_selection(state: State, prof_id: string)
-	state.active_picker = nil
-	state.picker_query = ""
-	if prof_id == state.profile then return end
+	clear_picker_state(state)
+	if prof_id == "" or prof_id == state.profile then
+		return
+	end
+	if #state.profiles > 0 then
+		local available = false
+		for _, p in state.profiles do
+			if p.id == prof_id then
+				available = true
+				break
+			end
+		end
+		if not available then
+			state.error_msg = "That profile is no longer available."
+			return
+		end
+	end
 	if state.draft ~= "" or #state.attachments > 0 then
 		state.error_msg = "Finish or clear your draft before switching profiles."
 		return
 	end
 	for _, item in state.queued_msgs do
-		if not item.admission then
+		if not item.admission or item.status == "failed" or item.status == "unknown" or item.status == "sending" then
 			state.error_msg = "Resolve pending messages before switching profiles."
 			return
 		end
 	end
-	state.bridge_id += 1
-	if state.child then state.child:kill() end
-	state.child = nil
+	local label = prof_id
+	for _, p in state.profiles do
+		if p.id == prof_id then
+			label = p.label
+			break
+		end
+	end
 	state.profile = prof_id
-	state.label = prof_id
+	state.label = label
+	state.bridge_id += 1
+	stop_child(state)
 	state.conn = "connecting"
+	state.conn_reason = nil
 	state.session_id = ""
 	state.compression_request = nil
 	state.binding = ""
@@ -2767,20 +2576,13 @@ local function apply_profile_selection(state: State, prof_id: string)
 	state.running = false
 	state.turn_started_at = nil
 	clear_live(state)
-	state.queued_msgs = {}
-	state.history = {}
-	state.history_saved = ""
-	state.history_idx = nil
-	state.undo_stack = {}
+	reset_session_state(state, false)
 	state.blobs = {}
 	state.bg_workers = {}
 	state.bg_expanded = false
-	state.bg_fold_open = {}
-	state.slash_outputs = {}
 	state.model_providers = {}
 	state.slash_catalog = {}
-	state.completions = {}
-	state.comp_open = false
+	state.model_scope = "all"
 	state.model = ""
 	state.provider = ""
 	state.reasoning = ""
@@ -2789,6 +2591,10 @@ local function apply_profile_selection(state: State, prof_id: string)
 	state.hidden = 0
 	state.notice_msg = nil
 	state.error_msg = nil
+	state.attachments = {}
+	state.draft = ""
+	state.cursor = 0
+	state.anchor = nil
 	spawn_bridge(state)
 	sync_status(state)
 end
@@ -2797,29 +2603,18 @@ local function render_model_picker(state: State): Node
 	local filtered = build_filtered_models(state)
 	local scopes: { any } = {}
 	local total_models = 0
-	for _, p in state.model_providers do
+	local providers = ordered_providers(state)
+	for _, p in providers do
 		total_models += #p.models
 	end
 	table.insert(scopes, { id = "all", label = "All", icon = "sparkle", count = total_models })
-	for _, p in state.model_providers do
-		if p.is_current then
-			table.insert(scopes, {
-				id = p.slug,
-				label = p.name,
-				mark = { icon = "provider:" .. p.slug, text = p.name },
-				count = #p.models,
-			})
-		end
-	end
-	for _, p in state.model_providers do
-		if not p.is_current then
-			table.insert(scopes, {
-				id = p.slug,
-				label = p.name,
-				mark = { icon = "provider:" .. p.slug, text = p.name },
-				count = #p.models,
-			})
-		end
+	for _, p in providers do
+		table.insert(scopes, {
+			id = p.slug,
+			label = p.name,
+			mark = { icon = "provider:" .. p.slug, text = p.name },
+			count = #p.models,
+		})
 	end
 
 	local items: { any } = {}
@@ -2936,16 +2731,31 @@ end
 local function render_profile_picker(state: State): Node
 	local items: { any } = {}
 	local order: { string } = {}
+	local current_id = "profile:" .. state.profile
+	local has_current = false
+	local selected = state.picker_selected
+	local selected_valid = false
 	for _, p in state.profiles do
+		local id = "profile:" .. p.id
 		table.insert(items, {
-			id = "profile:" .. p.id,
+			id = id,
 			label = p.label,
 			detail = if p.id == state.profile then "Current Telegram DM thread" else "Switch to Telegram DM thread",
 			icon = "hermes",
 		})
-		table.insert(order, "profile:" .. p.id)
+		table.insert(order, id)
+		if id == current_id then has_current = true end
+		if id == selected then selected_valid = true end
 	end
-	local selected = if state.picker_selected ~= "" then state.picker_selected else ("profile:" .. state.profile)
+	if not selected_valid then
+		if has_current then
+			selected = current_id
+		elseif #state.profiles > 0 then
+			selected = "profile:" .. state.profiles[1].id
+		else
+			selected = ""
+		end
+	end
 	return ui.node("picker", {
 		key = "profile-picker",
 		size = "md",
@@ -2956,7 +2766,7 @@ local function render_profile_picker(state: State): Node
 		items = items,
 		order = order,
 		selected = selected,
-		current = { "profile:" .. state.profile },
+		current = if has_current then { current_id } else {},
 	})
 end
 
@@ -2967,7 +2777,7 @@ local function render_layer(state: State): Node?
 	if state.active_picker == "effort" then
 		return ui.col({ render_effort_picker(state) })
 	end
-	if state.active_picker == "profile" and #state.profiles > 1 then
+	if state.active_picker == "profile" and has_profile_alternatives(state) then
 		return ui.col({ render_profile_picker(state) })
 	end
 	if not state.comp_open or #state.completions == 0 then
@@ -3052,12 +2862,10 @@ local block_def: BlockDef<State> = {
 			running = false,
 			turn_started_at = nil,
 			working_run_id = 0,
-			working_age_ms = 0,
 			turns = {},
 			last_turn_id = "",
 			respawn_delay_ms = 2000,
 			unloaded = false,
-			total = 0,
 			hidden = 0,
 			live_text = "",
 			live_thinking = "",
@@ -3073,7 +2881,7 @@ local block_def: BlockDef<State> = {
 			slash_outputs = {},
 			next_slash_id = 0,
 			draft = saved_draft,
-			cursor = utf16_len(saved_draft),
+			cursor = Editor.length(saved_draft),
 			anchor = nil,
 			attachments = {},
 			next_att_id = 0,
@@ -3096,12 +2904,19 @@ local block_def: BlockDef<State> = {
 			error_msg = nil,
 			notice_msg = nil,
 		}
-		active_states[cx.pane] = state
 		spawn_bridge(state)
 		tern.timer(60, function()
-			focus_composer(cx)
+			if not state.unloaded then
+				focus_composer(cx)
+			end
 		end)
 		return state
+	end,
+
+	unmount = function(state: State, _cx: BlockCx)
+		state.unloaded = true
+		state.bridge_id += 1
+		stop_child(state)
 	end,
 
 	title = function(state: State): string?
@@ -3151,7 +2966,7 @@ local block_def: BlockDef<State> = {
 		end
 		if kind == "edit" then
 			local expected_len = ev.len
-			if type(expected_len) == "number" and expected_len ~= utf16_len(state.draft) then
+			if type(expected_len) == "number" and expected_len ~= Editor.length(state.draft) then
 				return
 			end
 			local from_u16 = if type(ev.from) == "number" then ev.from else state.cursor
@@ -3167,15 +2982,9 @@ local block_def: BlockDef<State> = {
 						return
 					end
 				end
-				push_undo(state)
-				local updated, calc_cursor = splice_u16(state.draft, from_u16, to_u16, ins)
-				state.draft = updated
-				state.cursor = if new_cursor ~= nil then new_cursor else calc_cursor
-				state.anchor = nil
-				state.history_idx = nil
-				request_completions(state)
+				edit_draft(state, from_u16, to_u16, ins, new_cursor)
 			elseif new_cursor ~= nil then
-				state.cursor = math.clamp(new_cursor, 0, utf16_len(state.draft))
+				state.cursor = math.clamp(new_cursor, 0, Editor.length(state.draft))
 				state.anchor = nil
 			end
 			return
@@ -3184,10 +2993,7 @@ local block_def: BlockDef<State> = {
 		if kind == "undo" then
 			local prev = table.remove(state.undo_stack)
 			if prev ~= nil then
-				state.draft = prev.text
-				state.cursor = prev.cursor
-				state.anchor = nil
-				request_completions(state)
+				set_draft(state, prev.text, prev.cursor, true)
 			end
 			return
 		end
@@ -3268,7 +3074,7 @@ local block_def: BlockDef<State> = {
 				end
 				return
 			elseif act == "open_profile_picker" then
-				if state.active_picker == "profile" then
+				if state.active_picker == "profile" or not has_profile_alternatives(state) then
 					state.active_picker = nil
 					focus_composer(cx)
 				else
@@ -3339,28 +3145,31 @@ local block_def: BlockDef<State> = {
 				if q and act == "restore" then
 					local restored = if q.queue then "/q " .. q.text else q.text
 					state.draft = restored
-					state.cursor = utf16_len(restored)
+					state.cursor = Editor.length(restored)
 					state.anchor = nil
 					state.attachments = q.attachments or {}
 					focus_composer(cx)
 				end
 				state.error_msg = nil
 			elseif act == "approve" and type(ev.value) == "string" then
-				local pid, choice = string.match(ev.value, "^([^:]+):(.+)$")
-				if pid and choice then
-					local gen: number? = nil
+				-- prompt_id may itself contain ':', so split off the final choice token.
+				local pid, choice = string.match(ev.value, "^(.*):([^:]+)$")
+				if pid ~= nil and pid ~= "" and choice ~= nil then
+					local current: ApprovalItem? = nil
 					for _, a in state.approvals do
 						if a.prompt_id == pid then
-							gen = a.execution_generation
+							current = a
 							break
 						end
 					end
-					send_bridge(state, {
-						op = "approve",
-						prompt_id = pid,
-						choice = choice,
-						execution_generation = gen,
-					})
+					if current ~= nil and table.find(current.choices, choice) then
+						send_bridge(state, {
+							op = "approve",
+							prompt_id = pid,
+							choice = choice,
+							execution_generation = current.execution_generation,
+						})
+					end
 				end
 			elseif act == "dismiss_slash" and type(ev.value) == "string" then
 				local kept_so: { SlashOutput } = {}
@@ -3378,6 +3187,9 @@ local block_def: BlockDef<State> = {
 
 	key = function(state: State, key: Key, cx: BlockCx): boolean?
 		local name = key.name
+		local typed = if type(key.text) == "string" and #key.text > 0 and not key.ctrl and not key.meta and not key.alt
+			then key.text
+			else nil
 
 		-- Modal picker keyboard handling (model / effort / profile)
 		if state.active_picker ~= nil then
@@ -3410,14 +3222,14 @@ local block_def: BlockDef<State> = {
 					return true
 				elseif name == "backspace" then
 					if #state.picker_query > 0 then
-						local prev = prev_u16_step(state.picker_query, utf16_len(state.picker_query))
-						local updated = splice_u16(state.picker_query, prev, utf16_len(state.picker_query), "")
+						local prev = Editor.previous(state.picker_query, Editor.length(state.picker_query))
+						local updated = Editor.splice(state.picker_query, prev, Editor.length(state.picker_query), "")
 						state.picker_query = updated
 						state.picker_selected = ""
 					end
 					return true
-				elseif key.text ~= nil and #key.text > 0 and not key.ctrl and not key.meta and not key.alt then
-					state.picker_query ..= key.text
+				elseif typed ~= nil then
+					state.picker_query ..= typed
 					state.picker_selected = ""
 					return true
 				end
@@ -3482,14 +3294,7 @@ local block_def: BlockDef<State> = {
 			if pasted_imgs ~= nil and stage_image_paths(state, pasted_imgs) then
 				return true
 			end
-			push_undo(state)
-			local from_u16 = state.anchor or state.cursor
-			local updated, cur = splice_u16(state.draft, from_u16, state.cursor, key.text)
-			state.draft = updated
-			state.cursor = cur
-			state.anchor = nil
-			state.history_idx = nil
-			request_completions(state)
+			edit_draft(state, state.anchor or state.cursor, state.cursor, key.text)
 			return true
 		end
 
@@ -3512,10 +3317,7 @@ local block_def: BlockDef<State> = {
 				return true
 			end
 			if state.draft ~= "" then
-				push_undo(state)
-				state.draft = ""
-				state.cursor = 0
-				state.anchor = nil
+				edit_draft(state, 0, Editor.length(state.draft), "", 0)
 				state.comp_open = false
 				return true
 			end
@@ -3532,12 +3334,7 @@ local block_def: BlockDef<State> = {
 
 		if name == "enter" or name == "return" then
 			if key.shift or key.alt or key.ctrl then
-				push_undo(state)
-				local from_u16 = state.anchor or state.cursor
-				local updated, cur = splice_u16(state.draft, from_u16, state.cursor, "\n")
-				state.draft = updated
-				state.cursor = cur
-				state.anchor = nil
+				edit_draft(state, state.anchor or state.cursor, state.cursor, "\n")
 				state.comp_open = false
 				return true
 			end
@@ -3567,10 +3364,8 @@ local block_def: BlockDef<State> = {
 				elseif state.history_idx > 1 then
 					state.history_idx -= 1
 				end
-				state.draft = state.history[state.history_idx :: number] or ""
-				state.cursor = utf16_len(state.draft)
-				state.anchor = nil
-				request_completions(state)
+				local recalled = state.history[state.history_idx :: number] or ""
+				set_draft(state, recalled, nil, true)
 				return true
 			end
 			return false
@@ -3584,14 +3379,13 @@ local block_def: BlockDef<State> = {
 			if state.history_idx ~= nil then
 				if state.history_idx < #state.history then
 					state.history_idx += 1
-					state.draft = state.history[state.history_idx :: number] or ""
+					local recalled = state.history[state.history_idx :: number] or ""
+					set_draft(state, recalled, nil, true)
 				else
 					state.history_idx = nil
-					state.draft = state.history_saved
+					local saved = state.history_saved
+					set_draft(state, saved, nil, true)
 				end
-				state.cursor = utf16_len(state.draft)
-				state.anchor = nil
-				request_completions(state)
 				return true
 			end
 			return false
@@ -3599,44 +3393,26 @@ local block_def: BlockDef<State> = {
 
 		if name == "backspace" then
 			if state.anchor ~= nil and state.anchor ~= state.cursor then
-				push_undo(state)
-				local updated, cur = splice_u16(state.draft, state.anchor, state.cursor, "")
-				state.draft = updated
-				state.cursor = cur
-				state.anchor = nil
-				request_completions(state)
+				edit_draft(state, state.anchor, state.cursor, "")
 				return true
 			end
 			if state.cursor > 0 then
-				push_undo(state)
-				local prev = prev_u16_step(state.draft, state.cursor)
-				local updated, cur = splice_u16(state.draft, prev, state.cursor, "")
-				state.draft = updated
-				state.cursor = cur
-				request_completions(state)
+				local prev = Editor.previous(state.draft, state.cursor)
+				edit_draft(state, prev, state.cursor, "")
 				return true
 			end
 			return false
 		end
 
 		if name == "delete" then
-			local len = utf16_len(state.draft)
+			local len = Editor.length(state.draft)
 			if state.anchor ~= nil and state.anchor ~= state.cursor then
-				push_undo(state)
-				local updated, cur = splice_u16(state.draft, state.anchor, state.cursor, "")
-				state.draft = updated
-				state.cursor = cur
-				state.anchor = nil
-				request_completions(state)
+				edit_draft(state, state.anchor, state.cursor, "")
 				return true
 			end
 			if state.cursor < len then
-				push_undo(state)
-				local nxt = next_u16_step(state.draft, state.cursor)
-				local updated, cur = splice_u16(state.draft, state.cursor, nxt, "")
-				state.draft = updated
-				state.cursor = cur
-				request_completions(state)
+				local nxt = Editor.following(state.draft, state.cursor)
+				edit_draft(state, state.cursor, nxt, "")
 				return true
 			end
 			return false
@@ -3644,13 +3420,13 @@ local block_def: BlockDef<State> = {
 
 		if name == "left" and not key.meta then
 			state.anchor = nil
-			state.cursor = prev_u16_step(state.draft, state.cursor)
+			state.cursor = Editor.previous(state.draft, state.cursor)
 			return true
 		end
 
 		if name == "right" and not key.meta then
 			state.anchor = nil
-			state.cursor = next_u16_step(state.draft, state.cursor)
+			state.cursor = Editor.following(state.draft, state.cursor)
 			return true
 		end
 
@@ -3662,32 +3438,20 @@ local block_def: BlockDef<State> = {
 
 		if name == "end" or (key.ctrl and name == "e") then
 			state.anchor = nil
-			state.cursor = utf16_len(state.draft)
+			state.cursor = Editor.length(state.draft)
 			return true
 		end
 
 		if key.ctrl and name == "u" then
 			if state.cursor > 0 then
-				push_undo(state)
-				local updated, cur = splice_u16(state.draft, 0, state.cursor, "")
-				state.draft = updated
-				state.cursor = cur
-				state.anchor = nil
-				request_completions(state)
+				edit_draft(state, 0, state.cursor, "")
 				return true
 			end
 			return false
 		end
 
-		if key.text ~= nil and #key.text > 0 and not key.ctrl and not key.meta and not key.alt then
-			push_undo(state)
-			local from_u16 = state.anchor or state.cursor
-			local updated, cur = splice_u16(state.draft, from_u16, state.cursor, key.text)
-			state.draft = updated
-			state.cursor = cur
-			state.anchor = nil
-			state.history_idx = nil
-			request_completions(state)
+		if typed ~= nil then
+			edit_draft(state, state.anchor or state.cursor, state.cursor, typed)
 			return true
 		end
 
@@ -3696,33 +3460,3 @@ local block_def: BlockDef<State> = {
 }
 
 tern.block.define("chat", block_def)
-
-tern.on("pane_exited", function(ev: { pane: number, status: number })
-	local st = active_states[ev.pane]
-	if st then
-		st.unloaded = true
-		active_states[ev.pane] = nil
-	end
-	local child = active_children[ev.pane]
-	if child then
-		active_children[ev.pane] = nil
-		pcall(function()
-			child:close_stdin()
-			child:kill("terminate")
-		end)
-	end
-end)
-
-tern.on("unload", function()
-	for pane, st in active_states do
-		st.unloaded = true
-		active_states[pane] = nil
-	end
-	for pane, child in active_children do
-		active_children[pane] = nil
-		pcall(function()
-			child:close_stdin()
-			child:kill("terminate")
-		end)
-	end
-end)

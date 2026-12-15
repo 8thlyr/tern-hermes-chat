@@ -1,7 +1,7 @@
 --!strict
 -- Requests belong to this pane. Admissions belong to the gateway; never match by text.
 export type Attachment = {
-	id: string, path: string, mime: string, name: string, size: number, blob: string?,
+	id: string, path: string, mime: string, name: string, size: number, sha256: string, blob: string?,
 }
 export type Item = {
 	id: string, text: string, status: string, admission: string?,
@@ -33,6 +33,22 @@ local function disconnect(items: { Item })
 	end
 end
 
+-- A session rotation drops pending work that belongs to the old session. Keep only
+-- rows the user can still recover, now explicitly unsent or unknown and never
+-- resumable by the bridge in the new session.
+local function recover(items: { Item }): { Item }
+	local kept: { Item } = {}
+	for _, item in items do
+		if item.status == "failed" or item.status == "unknown" or item.status == "sending" then
+			item.status = if item.status == "failed" then "failed" else "unknown"
+			item.admission = nil
+			item.generation = nil
+			table.insert(kept, item)
+		end
+	end
+	return kept
+end
+
 local function reconcile(items: { Item }, pending: { any }, held: boolean): { Item }
 	local result: { Item } = {}
 	local byAdmission: { [string]: Item } = {}
@@ -54,4 +70,4 @@ local function reconcile(items: { Item }, pending: { any }, held: boolean): { It
 	return result
 end
 
-return { take = take, start = start, disconnect = disconnect, reconcile = reconcile }
+return { take = take, start = start, disconnect = disconnect, reconcile = reconcile, recover = recover }

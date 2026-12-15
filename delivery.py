@@ -1,7 +1,11 @@
 """One owner RPC per delivery. A steer is not an idempotent admission."""
 from __future__ import annotations
 
+import asyncio
 import base64
+from hashlib import sha256
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +20,25 @@ class Unconfirmed(Exception):
     """Do not resubmit: the original may already have reached the agent."""
 
 
+def _image_payload(image: dict[str, str]) -> str:
+    """Do not send a file that has changed since the user saw the preview."""
+    try:
+        fd = os.open(image['path'], os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise Refused('The attachment is not a regular file.')
+            data = stream.read(MAX_IMAGE_BYTES + 1)
+    except OSError as exc:
+        raise Refused('Cannot read the attached image.') from exc
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        raise Refused('Image is empty or exceeds 10 MiB.')
+    if sha256(data).hexdigest() != image['sha256']:
+        raise Refused('The image changed. Remove it and attach it again to review the new version.')
+    return base64.b64encode(data).decode('ascii')
+
+
 async def deliver(rpc, session: dict[str, str], generation: int | None,
-                  text: str, images: list[str], request_id: str, *, queue: bool = False) -> dict[str, Any]:
+                  text: str, images: list[dict[str, str]], request_id: str, *, queue: bool = False) -> dict[str, Any]:
     if not text and not images:
         raise Refused('Empty message.')
     if generation is not None and not images and not queue:
@@ -32,16 +53,9 @@ async def deliver(rpc, session: dict[str, str], generation: int | None,
         return {'status': 'steered', 'generation': generation}
 
     attachments = []
-    for path in images:
-        try:
-            with Path(path).open('rb') as stream:
-                data = stream.read(MAX_IMAGE_BYTES + 1)
-        except OSError as exc:
-            raise Refused('Cannot read the attached image.') from exc
-        if not data or len(data) > MAX_IMAGE_BYTES:
-            raise Refused('Image is empty or exceeds 10 MB.')
-        item = await rpc('image.attach_bytes', **session, filename=Path(path).name,
-                         content_base64=base64.b64encode(data).decode('ascii'))
+    for image in images:
+        item = await rpc('image.attach_bytes', **session, filename=Path(image['path']).name,
+                         content_base64=await asyncio.to_thread(_image_payload, image))
         attachments.append({'path': item['path'], 'mime': item['mime']})
     # Null means no media. The owner rejects [] and omission can inherit staged uploads.
     submit = dict(session, text=text, submission_id=request_id, attachments=attachments or None)

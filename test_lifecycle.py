@@ -1,8 +1,13 @@
 import asyncio
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from test_bridge import _FakeClient, bridge
+import chat_transcript as transcript
+import hermes_bridge as bridge
+from test_bridge import _FakeClient
 
 
 class Lifecycle(unittest.IsolatedAsyncioTestCase):
@@ -14,7 +19,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.client = b.client = _FakeClient({})
         self.events = []
         self.enterContext(patch.object(bridge, 'emit', side_effect=self.events.append))
-        self.route = self.enterContext(patch.object(bridge, '_lookup_route_session_id', return_value='sample'))
+        self.route = self.enterContext(patch.object(bridge.routes, 'session_id', return_value='sample'))
         self.enterContext(patch.object(b, '_schedule_resync'))
         self.enterContext(patch.object(b, '_sync_bg_workers'))
 
@@ -37,7 +42,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_fallback_after_ambiguous_or_refused_delivery(self):
         for i, reply in enumerate((TimeoutError(), {'status': 'rejected'},
-                {'status': 'rejected', 'delivered': False}, bridge.GatewayRPCError(4010, 'unsupported')), 1):
+                {'status': 'rejected', 'delivered': False}, bridge.GatewayRPCError('permission_denied', 4010)), 1):
             self.client.responses['session.steer'] = reply
             await self.command(request_id=str(i))
             self.assertEqual(self.events[-1]['type'], 'submit_error')
@@ -46,16 +51,16 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m for m, _ in self.client.calls], ['session.steer'] * 4)
 
     async def test_plain_text_after_failed_upload_does_not_inherit_staged_media(self):
-        from tempfile import TemporaryDirectory
-        from pathlib import Path
-
         self.b.running = False
         self.client.responses['image.attach_bytes'] = {'path': 'staged', 'mime': 'image/png'}
         self.client.responses['prompt.submit'] = {'status': 'queued', 'admission_id': 'text'}
         with TemporaryDirectory() as tmp:
             first = Path(tmp) / 'first.png'
             first.write_bytes(b'image')
-            await self.command(running=False, images=[str(first), str(first.with_name('missing.png'))])
+            await self.command(running=False, images=[
+                {'path': str(first), 'sha256': sha256(b'image').hexdigest()},
+                {'path': str(first.with_name('missing.png')), 'sha256': sha256(b'other').hexdigest()},
+            ])
         self.assertEqual(self.events[-1]['type'], 'submit_error')
         await self.command(running=False, request_id='2')
         self.assertEqual([method for method, _ in self.client.calls], ['image.attach_bytes', 'prompt.submit'])
@@ -69,6 +74,34 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertIn('invalid_params', self.events[-1]['message'])
         self.assertNotIn('sample detail', self.events[-1]['message'])
         self.assertFalse(self.events[-1]['uncertain'])
+
+    async def test_post_admission_storage_failure_is_not_safe_to_resend(self):
+        for n, reason in enumerate(('storage_unavailable', 'internal_error', 'queue_full'), 1):
+            self.client.responses['prompt.submit'] = bridge.GatewayRPCError('request_failed', data={'reason': reason})
+            await self.command(queue=True, request_id=str(n))
+            self.assertEqual(self.events[-1]['type'], 'submit_error')
+            self.assertEqual(self.events[-1]['uncertain'], reason != 'queue_full')
+        self.assertEqual([method for method, _ in self.client.calls], ['prompt.submit'] * 3)
+
+    async def test_approval_choices_and_scope_survive_refresh(self):
+        prompt = dict(prompt_id='ticket:1', choices=['once', 'deny'], command='example',
+                      description='Read the selected file')
+        await self.frame('approval.request', 1, **prompt)
+        live = self.events[-1]
+        self.b._emit_snapshot([dict(prompt, kind='approval')], [])
+        resumed = self.events[-1]['approvals'][0]
+        self.assertEqual(live, dict(resumed, type='approval_request'))
+        self.assertEqual(resumed['choices'], ['once', 'deny'])
+        self.assertEqual(resumed['reason'], prompt['description'])
+        self.assertEqual(resumed['execution_generation'], 7)
+
+    async def test_approval_cannot_answer_a_previous_turn(self):
+        await self.command('approve', execution_generation=6, prompt_id='ticket:1', choice='once')
+        self.assertEqual(self.events[-1]['type'], 'error')
+        self.assertFalse(self.client.calls)
+        await self.command('approve', execution_generation=7, prompt_id='ticket:2', choice='deny')
+        self.assertEqual(self.events[-1], {'type': 'approval_settled', 'prompt_id': 'ticket:2'})
+        self.assertEqual(self.client.calls[0][1]['choice'], 'deny')
 
     async def test_lost_slash_reply_is_not_a_prompt(self):
         self.client.responses['slash.exec'] = TimeoutError()
@@ -122,6 +155,17 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.calls, [])
         self.assertEqual([e['type'] for e in self.events], ['submit_error'] * 3)
 
+    async def test_compression_started_elsewhere_is_detected_on_resume_and_live(self):
+        pending = [dict(status='started', text='/compact here 2', admission_id='cmd')]
+        self.b._emit_snapshot([], pending)
+        self.assertTrue(self.events[-1]['compressing'])
+        await self.frame('session.info', 1, pending=pending)
+        self.assertTrue(self.events[-1]['compressing'])
+        pending[0]['status'] = 'queued'
+        await self.frame('session.info', 2, pending=pending)
+        self.assertFalse(self.events[-1]['compressing'])
+        self.assertEqual(self.events[-1]['items'][0]['id'], 'cmd')
+
     async def test_compression_queues_in_order_across_start_race(self):
         self.b.running = False
         self.client.responses['prompt.submit'] = {'status': 'started', 'admission_id': 'comp'}
@@ -169,9 +213,16 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m for m, _ in self.client.calls], ['prompt.submit', 'prompt.submit'])
         self.assertTrue(self.events[-1]['uncertain'])
 
+    async def test_changed_image_never_uploads_bytes_the_user_did_not_preview(self):
+        with TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'shot.png'
+            image.write_bytes(b'new private content')
+            await self.command(queue=True, images=[{'path': str(image), 'sha256': sha256(b'preview').hexdigest()}])
+        self.assertFalse(self.client.calls)
+        self.assertFalse(self.events[-1]['uncertain'])
+        self.assertIn('image changed', self.events[-1]['message'])
+
     async def test_queue_shortcut_preserves_attachments(self):
-        from tempfile import TemporaryDirectory
-        from pathlib import Path
         self.client.responses.update({
             'image.attach_bytes': {'path': 'staged', 'mime': 'image/png'},
             'prompt.submit': {'status': 'queued', 'admission_id': 'qimg'},
@@ -179,7 +230,8 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as tmp:
             image = Path(tmp) / 'shot.png'
             image.write_bytes(b'image')
-            await self.command(request_id='15', text='look', images=[str(image)], queue=True)
+            await self.command(request_id='15', text='look', queue=True,
+                               images=[{'path': str(image), 'sha256': sha256(b'image').hexdigest()}])
         self.assertEqual([m for m, _ in self.client.calls], ['image.attach_bytes', 'prompt.submit'])
         self.assertNotIn('session.steer', [m for m, _ in self.client.calls])
         submit = self.client.calls[-1][1]
@@ -188,8 +240,9 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(submit['attachments']), 1)
 
     async def test_missing_profile_never_falls_back(self):
-        with patch.object(bridge, '_discover_telegram_routes', return_value={'default': {}}):
-            self.assertFalse(await self.b.attach('other'))
+        with patch.object(bridge.routes, 'discover', return_value={'default': {'label': 'Hermes'}}):
+            self.assertFalse(await self.b.attach())
+        self.assertEqual(self.events[0], {'type': 'profiles', 'profiles': [{'id': 'default', 'label': 'Hermes'}]})
         self.assertEqual(self.client.calls, [])
 
     async def test_phone_reply_stays_in_loaded_history_across_refresh(self):
@@ -198,7 +251,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
                      dict(role='assistant', row_id=32, text='Omarchy reply')])
         self.client.responses['session.resume'] = dict(session_id='sample', subscription_id='sub',
             running=False, display_messages=rows)
-        with patch.object(bridge, '_discover_telegram_routes', return_value={
+        with patch.object(bridge.routes, 'discover', return_value={
                 'other': dict(session_key='route', session_id='sample', label='Other')}):
             await self.b.attach(preserve_window=True)
             first = self.events[-1]
@@ -209,7 +262,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(refreshed['turns'][:len(first['turns'])], first['turns'])
             self.assertEqual(refreshed['turns'][-1]['text'], 'later 64')
             await self.command(op='load_more')
-            self.assertEqual(self.events[-1]['turns'] + refreshed['turns'], bridge._normalize_turns(rows))
+            self.assertEqual(self.events[-1]['turns'] + refreshed['turns'], transcript.normalize_turns(rows))
             rows[:] = [dict(role='user', row_id=99, text='after compression')]
             await self.b.attach(preserve_window=True)
             self.assertEqual(self.events[-1]['turns'][0]['text'], 'after compression')
@@ -220,7 +273,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.client.responses.update({'session.resume': dict(session_id='sample', running=True,
             subscription_id='new', replay_epoch='new', last_sequence=12, execution_generation=8,
             display_messages=[], messages=[dict(role='user', text='hidden')])})
-        with patch.object(bridge, '_discover_telegram_routes', return_value={
+        with patch.object(bridge.routes, 'discover', return_value={
                 'other': dict(session_key='different', session_id='wrong', label='Other')}):
             self.assertTrue(await b.attach(preserve_window=True))
         self.assertEqual(self.client.calls[0][1]['session_id'], 'sample')

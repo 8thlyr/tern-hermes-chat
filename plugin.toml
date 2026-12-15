@@ -1,8 +1,8 @@
 schema = 1
 id = "hermes-chat"
 name = "Hermes Chat"
-version = "0.2.7"
-description = "Chat with Hermes directly in a Tern block, 1:1 synced with your Telegram DM thread."
+version = "0.3.0"
+description = "Chat with Hermes Agent in a native Tern block synced with your Telegram conversation."
 icon = "hermes"
 host = "host.luau"
 window = "window.luau"
